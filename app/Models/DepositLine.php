@@ -8,7 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
-    'deposit_id', 'customer_receipt_id', 'sales_receipt_id', 'account_id', 'contact_id',
+    'deposit_id', 'customer_receipt_id', 'sales_receipt_id', 'account_id', 'contact_id', 'payment_method_id',
     'description', 'amount_cents', 'line_order',
     'class_id', 'location_id', 'fund_id',
 ])]
@@ -54,6 +54,14 @@ class DepositLine extends Model
     public function contact(): BelongsTo
     {
         return $this->belongsTo(Contact::class)->withoutGlobalScopes();
+    }
+
+    /**
+     * @return BelongsTo<PaymentMethod, $this>
+     */
+    public function paymentMethod(): BelongsTo
+    {
+        return $this->belongsTo(PaymentMethod::class);
     }
 
     public function isReceiptSource(): bool

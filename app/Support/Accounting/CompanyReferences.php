@@ -17,6 +17,7 @@ final class CompanyReferences
     private const TABLES = [
         'account_id' => 'accounts',
         'contact_id' => 'contacts',
+        'payment_method_id' => 'payment_methods',
         'customer_id' => 'contacts',
         'item_id' => 'items',
         'tax_code_id' => 'tax_codes',

@@ -236,6 +236,7 @@ final class RowTransformer
             'sales_receipt_id' => 'sales_receipts',
             'account_id' => 'accounts',
             'contact_id' => 'contacts',
+            'payment_method_id' => 'payment_methods',
             'class_id' => 'classifications',
             'location_id' => 'locations',
             'fund_id' => 'funds',

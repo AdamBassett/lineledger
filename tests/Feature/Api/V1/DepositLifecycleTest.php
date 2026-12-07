@@ -5,7 +5,9 @@ use App\Enums\DepositStatus;
 use App\Models\Account;
 use App\Models\Company;
 use App\Models\CompanyApiKey;
+use App\Models\Contact;
 use App\Models\Deposit;
+use App\Models\PaymentMethod;
 
 beforeEach(function () {
     $this->company = Company::factory()->create();
@@ -58,6 +60,49 @@ it('shows a single deposit', function () {
         ->assertJsonPath('data.id', $id)
         ->assertJsonPath('data.status', 'posted')
         ->assertJsonPath('data.amount_cents', 25000);
+});
+
+it('saves and returns other-line contact and payment-method details', function () {
+    app()->instance('current_company', $this->company);
+    $customer = Contact::create([
+        'display_name' => 'Equipment Customer',
+        'is_customer' => true,
+        'is_active' => true,
+    ]);
+    $method = PaymentMethod::create([
+        'name' => 'Wire transfer',
+        'is_active' => true,
+    ]);
+    app()->forgetInstance('current_company');
+
+    $response = $this->postJson('/api/v1/deposits', depositPayload([
+        'lines' => [[
+            'account_id' => $this->income->id,
+            'contact_id' => $customer->id,
+            'payment_method_id' => $method->id,
+            'amount_cents' => 12500,
+        ]],
+    ]), depositAuthHeader());
+
+    $response->assertStatus(201)
+        ->assertJsonPath('data.lines.0.contact_id', $customer->id)
+        ->assertJsonPath('data.lines.0.payment_method_id', $method->id);
+
+    app()->instance('current_company', $this->company);
+    $vendor = Contact::create([
+        'display_name' => 'Equipment Supplier',
+        'is_vendor' => true,
+        'is_active' => true,
+    ]);
+    app()->forgetInstance('current_company');
+
+    $this->postJson('/api/v1/deposits', depositPayload([
+        'lines' => [[
+            'account_id' => $this->income->id,
+            'contact_id' => $vendor->id,
+            'amount_cents' => 12500,
+        ]],
+    ]), depositAuthHeader())->assertStatus(422);
 });
 
 it('creates a draft when post is false', function () {

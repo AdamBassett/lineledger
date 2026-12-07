@@ -31,7 +31,7 @@ new #[Title('Deposit')] class extends Component {
     public function mount(Company $company, Deposit $deposit): void
     {
         $this->company = $company;
-        $this->deposit = $deposit->load('lines.customerReceipt.contact', 'lines.account', 'lines.contact', 'bankAccount', 'journalEntry');
+        $this->deposit = $deposit->load('lines.customerReceipt.contact', 'lines.customerReceipt.paymentMethod', 'lines.salesReceipt.contact', 'lines.salesReceipt.paymentMethod', 'lines.account', 'lines.contact', 'lines.paymentMethod', 'bankAccount', 'journalEntry');
     }
 
     #[Requires(null, PermissionAction::Delete)]
@@ -158,7 +158,9 @@ new #[Title('Deposit')] class extends Component {
             <thead class="bg-muted">
                 <tr>
                     <th class="px-4 py-2 text-left">{{ __('Source') }}</th>
+                    <th class="px-4 py-2 text-left">{{ __('Received from') }}</th>
                     <th class="px-4 py-2 text-left">{{ __('Description') }}</th>
+                    <th class="px-4 py-2 text-left">{{ __('Payment method') }}</th>
                     <th class="px-4 py-2 text-right">{{ __('Amount') }}</th>
                 </tr>
             </thead>
@@ -175,14 +177,16 @@ new #[Title('Deposit')] class extends Component {
                                 {{ optional($line->account)->code }} — {{ optional($line->account)->name }}
                             @endif
                         </td>
+                        <td class="px-4 py-2">{{ $line->contact?->display_name ?? $line->customerReceipt?->contact?->display_name ?? $line->salesReceipt?->contact?->display_name ?? '—' }}</td>
                         <td class="px-4 py-2 text-muted-foreground">{{ $line->description }}</td>
+                        <td class="px-4 py-2">{{ $line->paymentMethod?->displayName() ?? $line->customerReceipt?->paymentMethod?->displayName() ?? $line->salesReceipt?->paymentMethod?->displayName() ?? '—' }}</td>
                         <td class="px-4 py-2 text-right font-mono">{{ number_format($line->amount_cents / 100, 2) }}</td>
                     </tr>
                 @endforeach
             </tbody>
             <tfoot class="bg-muted">
                 <tr class="text-base">
-                    <td colspan="2" class="px-4 py-2 text-right font-semibold">{{ __('Deposit total') }}</td>
+                    <td colspan="4" class="px-4 py-2 text-right font-semibold">{{ __('Deposit total') }}</td>
                     <td class="px-4 py-2 text-right font-mono font-semibold">{{ number_format($deposit->amount_cents / 100, 2) }}</td>
                 </tr>
             </tfoot>

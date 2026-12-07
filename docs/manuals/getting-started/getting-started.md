@@ -331,8 +331,10 @@ the bank statement, one deposit in the books. The checkbox in the header row tic
 (and clears them all again), any column header sorts the list (click it again to flip the
 direction), and the receipt number is a link that opens that receipt in a new tab, so the
 half-built deposit survives the detour. *Other deposits*, below the list, is for money that didn't
-come in through a receipt; its lines pick an account the same way an invoice line does, by
-typing the number or name.
+come in through a receipt. It opens with a blank line for direct entries; choose the account
+the same way as on an invoice line, by typing the number or name. You can also choose who
+the money was received from and the payment method. An untouched blank line is ignored when
+the deposit is saved.
 
 > **Tip.** The **Export** menu beside the *Undeposited receipts* heading downloads the list as
 > PDF, CSV or Excel, in the order shown and with the ticks as they stand; the PDF and Excel

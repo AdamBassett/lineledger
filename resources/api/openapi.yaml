@@ -1379,7 +1379,8 @@ components:
               id: { type: integer }
               customer_receipt_id: { type: [integer, "null"] }
               account_id: { type: [integer, "null"] }
-              contact_id: { type: [integer, "null"] }
+              contact_id: { type: [integer, "null"], description: "Customer who provided the funds on an other deposit line." }
+              payment_method_id: { type: [integer, "null"] }
               description: { type: [string, "null"] }
               amount_cents: { type: integer }
     DepositInput:
@@ -1401,7 +1402,8 @@ components:
             properties:
               customer_receipt_id: { type: [integer, "null"] }
               account_id: { type: [integer, "null"], description: "Required when customer_receipt_id is absent." }
-              contact_id: { type: [integer, "null"] }
+              contact_id: { type: [integer, "null"], description: "Customer who provided the funds on an other deposit line." }
+              payment_method_id: { type: [integer, "null"], description: "Payment method for an other deposit line." }
               description: { type: [string, "null"], maxLength: 1000 }
               amount_cents: { type: [integer, "null"], minimum: -999999999999, maximum: 999999999999, description: "Required on an account line; never 0. On a receipt line it defaults to the receipt's amount when omitted (negative for a card refund); a supplied value is used as sent. A negative account line nets a fee out of the deposit. The deposit total may be negative — a batch where refunds outweigh receipts — and then posts as money out of the bank." }
 

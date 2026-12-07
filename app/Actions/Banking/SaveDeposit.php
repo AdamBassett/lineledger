@@ -20,7 +20,7 @@ use Illuminate\Support\Facades\DB;
  * Each line is one of two kinds:
  *   - receipt-source: { customer_receipt_id | sales_receipt_id: int, amount_cents?: int, description?: string }
  *       (amount_cents defaults to the receipt's amount when omitted, and must equal it when given)
- *   - other:          { account_id: int, contact_id?: int, amount_cents: int, description?: string }
+ *   - other:          { account_id: int, contact_id?: int, payment_method_id?: int, amount_cents: int, description?: string }
  *
  * Receipt lines are checked before anything is written
  * (DepositPoster::ensureReceiptLinesDepositable()): each must be a posted
@@ -112,6 +112,7 @@ final class SaveDeposit
                 $deposit->lines()->create([
                     'account_id' => $line['account_id'],
                     'contact_id' => $line['contact_id'] ?? null,
+                    'payment_method_id' => $line['payment_method_id'] ?? null,
                     'description' => $line['description'] ?? null,
                     'amount_cents' => (int) $line['amount_cents'],
                     'line_order' => $index,

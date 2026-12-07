@@ -14,10 +14,12 @@ use App\Livewire\Concerns\HandlesPeriodLockOverride;
 use App\Models\Account;
 use App\Models\Classification;
 use App\Models\Company;
+use App\Models\Contact;
 use App\Models\CustomerReceipt;
 use App\Models\Deposit;
 use App\Models\DepositLine;
 use App\Models\Location;
+use App\Models\PaymentMethod;
 use App\Models\SalesReceipt;
 use App\Rules\MoneyString;
 use App\Services\Posting\DepositPoster;
@@ -88,11 +90,7 @@ new #[Title('Make deposit')] class extends Component
 
     private const SORT_FIELDS = ['included', 'date', 'receipt_no', 'contact', 'payment_method', 'reference', 'amount'];
 
-    /**
-     * "Other" deposit lines (e.g. owner contribution, refund)
-     *
-     * @var array<int, array{account_id: ?int, contact_id: ?int, description: string, amount: string}>
-     */
+    /** @var array<int, array{account_id: ?int, contact_id: ?int, payment_method_id: ?int, description: string, amount: string, class_id: ?int, location_id: ?int}> */
     public array $otherLines = [];
 
     protected function editLockRecord(): ?Model
@@ -112,7 +110,7 @@ new #[Title('Make deposit')] class extends Component
             $this->deposit_no = $deposit->deposit_no;
             $this->deposit_date = $deposit->deposit_date->toDateString();
             $this->memo = $deposit->memo ?? '';
-            $this->otherLines = $this->mapOtherLines($deposit);
+            $this->otherLines = [...$this->mapOtherLines($deposit), $this->blankOtherLine()];
 
             $this->loadAvailableReceipts();
 
@@ -122,6 +120,7 @@ new #[Title('Make deposit')] class extends Component
         $this->deposit_date = $this->company->currentDateTime()->toDateString();
         $this->bank_account_id = $this->defaultBankAccountId();
         $this->deposit_no = app(DocumentNumberGenerator::class)->next($company, Deposit::class, 'deposit_no', 'DEP');
+        $this->otherLines = [$this->blankOtherLine()];
 
         $this->loadAvailableReceipts();
 
@@ -149,7 +148,7 @@ new #[Title('Make deposit')] class extends Component
 
         $this->bank_account_id = $source->bank_account_id;
         $this->memo = $source->memo ?? '';
-        $this->otherLines = $this->mapOtherLines($source);
+        $this->otherLines = [...$this->mapOtherLines($source), $this->blankOtherLine()];
 
         // Choosing the default bank already listed the accounts this request, before
         // this one was known. It may have been deactivated since.
@@ -159,7 +158,7 @@ new #[Title('Make deposit')] class extends Component
     /**
      * Map a deposit's non-receipt ("other") lines into the editable line shape.
      *
-     * @return array<int, array{account_id: ?int, contact_id: ?int, description: string, amount: string, class_id: ?int, location_id: ?int}>
+     * @return array<int, array{account_id: ?int, contact_id: ?int, payment_method_id: ?int, description: string, amount: string, class_id: ?int, location_id: ?int}>
      */
     protected function mapOtherLines(Deposit $deposit): array
     {
@@ -168,11 +167,28 @@ new #[Title('Make deposit')] class extends Component
             ->map(fn (DepositLine $line) => [
                 'account_id' => $line->account_id,
                 'contact_id' => $line->contact_id,
+                'payment_method_id' => $line->payment_method_id,
                 'description' => $line->description ?? '',
                 'amount' => number_format($line->amount_cents / 100, 2, '.', ''),
                 'class_id' => $line->class_id,
                 'location_id' => $line->location_id,
             ])->values()->all();
+    }
+
+    /**
+     * @return array{account_id: null, contact_id: null, payment_method_id: null, description: string, amount: string, class_id: null, location_id: null}
+     */
+    protected function blankOtherLine(): array
+    {
+        return [
+            'account_id' => null,
+            'contact_id' => null,
+            'payment_method_id' => null,
+            'description' => '',
+            'amount' => '',
+            'class_id' => null,
+            'location_id' => null,
+        ];
     }
 
     /**
@@ -451,20 +467,17 @@ new #[Title('Make deposit')] class extends Component
 
     public function addOtherLine(): void
     {
-        $this->otherLines[] = [
-            'account_id' => null,
-            'contact_id' => null,
-            'description' => '',
-            'amount' => '0.00',
-            'class_id' => null,
-            'location_id' => null,
-        ];
+        $this->otherLines[] = $this->blankOtherLine();
     }
 
     public function removeOtherLine(int $i): void
     {
         unset($this->otherLines[$i]);
         $this->otherLines = array_values($this->otherLines);
+
+        if ($this->otherLines === []) {
+            $this->otherLines[] = $this->blankOtherLine();
+        }
     }
 
     /**
@@ -487,8 +500,11 @@ new #[Title('Make deposit')] class extends Component
             ],
             'deposit_date' => ['required', 'date'],
             'memo' => ['nullable', 'string'],
+            'otherLines' => ['array'],
+            'otherLines.*' => ['array'],
             'otherLines.*.account_id' => ['nullable', 'integer', Rule::exists('accounts', 'id')->where('company_id', $companyId)],
-            'otherLines.*.contact_id' => ['nullable', 'integer', Rule::exists('contacts', 'id')->where('company_id', $companyId)],
+            'otherLines.*.contact_id' => ['nullable', 'integer', Rule::exists('contacts', 'id')->where('company_id', $companyId)->where('is_customer', true)],
+            'otherLines.*.payment_method_id' => ['nullable', 'integer', Rule::exists('payment_methods', 'id')->where('company_id', $companyId)],
             'otherLines.*.amount' => ['nullable', 'string', new MoneyString],
             'otherLines.*.class_id' => ['nullable', 'integer', Rule::exists('classifications', 'id')->where('company_id', $companyId)],
             'otherLines.*.location_id' => ['nullable', 'integer', Rule::exists('locations', 'id')->where('company_id', $companyId)],
@@ -496,24 +512,24 @@ new #[Title('Make deposit')] class extends Component
 
         // Validate at least one included line
         $included = collect($this->availableReceipts)->where('included', true);
-        $otherWithAmount = collect($this->otherLines)->filter(function ($l) {
-            try {
-                // Non-zero: positive = added funds, negative = a fee/deduction.
-                return Money::fromString($l['amount'] === '' ? '0' : $l['amount'])->cents !== 0;
-            } catch (Throwable) {
-                return false;
-            }
-        });
+        $otherWithData = collect($this->otherLines)->filter(fn (array $line) => $this->otherLineHasData($line));
 
-        if ($included->isEmpty() && $otherWithAmount->isEmpty()) {
+        if ($included->isEmpty() && $otherWithData->isEmpty()) {
             $this->addError('deposit', __('Select at least one receipt or add an "other" line.'));
 
             return null;
         }
 
-        foreach ($otherWithAmount as $line) {
-            if (! $line['account_id']) {
-                $this->addError('otherLines', __('Account required for other deposit lines.'));
+        foreach ($otherWithData as $index => $line) {
+            if (! filled($line['account_id'] ?? null)) {
+                $this->addError("otherLines.{$index}.account_id", __('Choose an account for this deposit line.'));
+
+                return null;
+            }
+
+            $amount = (string) ($line['amount'] ?? '');
+            if (Money::fromString($amount === '' ? '0' : $amount)->cents === 0) {
+                $this->addError("otherLines.{$index}.amount", __('Enter an amount for this deposit line.'));
 
                 return null;
             }
@@ -568,12 +584,13 @@ new #[Title('Make deposit')] class extends Component
             ];
         }
 
-        foreach ($otherWithAmount as $line) {
+        foreach ($otherWithData as $line) {
             $lines[] = [
-                'account_id' => $line['account_id'],
+                'account_id' => (int) $line['account_id'],
                 'contact_id' => ($line['contact_id'] ?? null) ?: null,
-                'description' => $line['description'] ?: null,
-                'amount_cents' => Money::fromString($line['amount'])->cents,
+                'payment_method_id' => ($line['payment_method_id'] ?? null) ?: null,
+                'description' => ($line['description'] ?? '') ?: null,
+                'amount_cents' => Money::fromString((string) $line['amount'])->cents,
                 'class_id' => $line['class_id'] ?? null,
                 'location_id' => $line['location_id'] ?? null,
             ];
@@ -716,6 +733,40 @@ new #[Title('Make deposit')] class extends Component
     }
 
     #[Computed]
+    public function customerOptions()
+    {
+        $selectedCustomerIds = collect($this->otherLines)->pluck('contact_id')->filter()->all();
+
+        return Contact::query()
+            ->where(function ($query) use ($selectedCustomerIds): void {
+                $query->where('is_customer', true)->where('is_active', true);
+
+                if ($selectedCustomerIds !== []) {
+                    $query->orWhereIn('id', $selectedCustomerIds);
+                }
+            })
+            ->orderBy('display_name')
+            ->get(['id', 'display_name']);
+    }
+
+    #[Computed]
+    public function paymentMethodOptions()
+    {
+        $selectedMethodIds = collect($this->otherLines)->pluck('payment_method_id')->filter()->all();
+
+        return PaymentMethod::query()
+            ->where(function ($query) use ($selectedMethodIds): void {
+                $query->where('is_active', true);
+
+                if ($selectedMethodIds !== []) {
+                    $query->orWhereIn('id', $selectedMethodIds);
+                }
+            })
+            ->orderBy('name')
+            ->get(['id', 'name']);
+    }
+
+    #[Computed]
     public function classificationOptions()
     {
         return Classification::query()->where('is_active', true)->orderBy('name')->get(['id', 'name']);
@@ -763,6 +814,20 @@ new #[Title('Make deposit')] class extends Component
         }
 
         return $sum;
+    }
+
+    protected function otherLineHasData(array $line): bool
+    {
+        $amount = $line['amount'] ?? '';
+        $amountCents = Money::fromString($amount === '' ? '0' : (string) $amount)->cents;
+
+        return $amountCents !== 0
+            || filled($line['account_id'] ?? null)
+            || filled($line['contact_id'] ?? null)
+            || filled($line['payment_method_id'] ?? null)
+            || filled($line['description'] ?? null)
+            || filled($line['class_id'] ?? null)
+            || filled($line['location_id'] ?? null);
     }
 }; ?>
 
@@ -877,8 +942,10 @@ new #[Title('Make deposit')] class extends Component
                     <table class="w-full text-sm" x-resizable-columns="'deposit-other-lines'" wire:ignore.self>
                         <thead class="bg-muted">
                             <tr>
+                                <th class="px-3 py-2 text-left w-48">{{ __('Received from') }}</th>
                                 <th class="relative px-3 py-2 text-left w-72" data-col="account" data-col-min="120" wire:ignore.self>{{ __('Account') }}<x-col-resize-handle /></th>
                                 <th class="px-3 py-2 text-left" data-col-flex>{{ __('Description') }}</th>
+                                <th class="px-3 py-2 text-left w-48">{{ __('Payment method') }}</th>
                                 @if ($this->tracksClasses)
                                     <th class="relative px-3 py-2 text-left w-40" data-col="class" data-col-min="80" wire:ignore.self><x-col-resize-handle edge="start" />{{ __('Class') }}</th>
                                 @endif
@@ -894,9 +961,28 @@ new #[Title('Make deposit')] class extends Component
                             @foreach ($otherLines as $i => $line)
                                 <tr wire:key="other-{{ $i }}" data-test="other-line-row">
                                     <td class="px-3 py-2">
+                                        <flux:select wire:model="otherLines.{{ $i }}.contact_id" aria-label="{{ __('Received from') }}" data-test="other-line-customer">
+                                            <flux:select.option value="">{{ __('— None —') }}</flux:select.option>
+                                            @foreach ($this->customerOptions as $customer)
+                                                <flux:select.option :value="$customer->id">{{ $customer->display_name }}</flux:select.option>
+                                            @endforeach
+                                        </flux:select>
+                                        @error("otherLines.{$i}.contact_id") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                    </td>
+                                    <td class="px-3 py-2">
                                         <x-account-combo model="otherLines.{{ $i }}.account_id" options="otherAccounts" :live="false" data-test="other-line-account" />
+                                        @error("otherLines.{$i}.account_id") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
                                     </td>
                                     <td class="px-3 py-2"><flux:input wire:model="otherLines.{{ $i }}.description" /></td>
+                                    <td class="px-3 py-2">
+                                        <flux:select wire:model="otherLines.{{ $i }}.payment_method_id" aria-label="{{ __('Payment method') }}" data-test="other-line-payment-method">
+                                            <flux:select.option value="">{{ __('— None —') }}</flux:select.option>
+                                            @foreach ($this->paymentMethodOptions as $method)
+                                                <flux:select.option :value="$method->id">{{ $method->displayName() }}</flux:select.option>
+                                            @endforeach
+                                        </flux:select>
+                                        @error("otherLines.{$i}.payment_method_id") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                    </td>
                                     @if ($this->tracksClasses)
                                         <td class="px-3 py-2">
                                             <flux:select wire:model="otherLines.{{ $i }}.class_id" data-test="other-line-class">
@@ -917,7 +1003,10 @@ new #[Title('Make deposit')] class extends Component
                                             </flux:select>
                                         </td>
                                     @endif
-                                    <td class="px-3 py-2"><x-amount-input model="otherLines.{{ $i }}.amount" class="text-right" data-test="other-amount" /></td>
+                                    <td class="px-3 py-2">
+                                        <x-amount-input model="otherLines.{{ $i }}.amount" class="text-right" data-test="other-amount" />
+                                        @error("otherLines.{$i}.amount") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                    </td>
                                     <td class="px-3 py-2 text-right">
                                         <flux:button variant="ghost" size="sm" icon="x-mark" type="button" wire:click="removeOtherLine({{ $i }})" />
                                     </td>
