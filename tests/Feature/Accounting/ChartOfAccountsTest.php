@@ -3,6 +3,7 @@
 use App\Actions\Accounting\EnableCompanyCurrency;
 use App\Actions\Accounting\SaveAccount;
 use App\Enums\AccountSubtype;
+use App\Enums\AccountType;
 use App\Models\Account;
 use App\Models\Company;
 use App\Models\JournalEntry;
@@ -299,18 +300,94 @@ it('requires unique code per company', function () {
     app()->forgetInstance('current_company');
 });
 
-it('links each account code and name to its General Ledger report', function () {
+it('links asset account codes and names to their register', function () {
     $company = Company::factory()->create();
     app()->instance('current_company', $company);
 
     $bank = Account::query()->where('subtype', AccountSubtype::Bank->value)->first();
-    $ledgerUrl = route('reports.general-ledger', ['company' => $company->slug, 'account' => $bank->id]);
+    $registerUrl = route('banking.register', ['company' => $company->slug, 'account' => $bank->id]);
 
     Livewire::actingAs(actAsCompanyOwner($company))->test('pages::accounts.index', ['company' => $company])
-        ->assertSeeHtml('data-test="account-ledger-link"')
-        ->assertSeeHtml('href="'.$ledgerUrl.'"')
+        ->assertSeeHtml('data-test="account-register-link"')
+        ->assertSeeHtml('href="'.$registerUrl.'"')
         ->assertSeeHtml('>'.$bank->code.'</a>')
         ->assertSeeHtml('>'.e($bank->name).'</a>');
+});
+
+it('opens eligible asset and liability registers while control accounts retain their ledger links', function () {
+    $company = Company::factory()->create();
+    app()->instance('current_company', $company);
+
+    $card = Account::query()->where('subtype', AccountSubtype::CreditCard->value)->firstOrFail();
+    $longTermLiability = Account::query()->where('subtype', AccountSubtype::LongTermLiability->value)->firstOrFail();
+    $accountsPayable = Account::query()->where('subtype', AccountSubtype::AccountsPayable->value)->firstOrFail();
+    $accountsReceivable = Account::query()->where('subtype', AccountSubtype::AccountsReceivable->value)->firstOrFail();
+    $undepositedFunds = Account::query()->where('subtype', AccountSubtype::UndepositedFunds->value)->firstOrFail();
+    $otherAsset = Account::create([
+        'company_id' => $company->id,
+        'code' => '1590',
+        'name' => 'Security Deposit',
+        'subtype' => AccountSubtype::OtherAsset,
+        'type' => AccountType::Asset,
+        'normal_balance' => AccountType::Asset->normalBalance(),
+    ]);
+    $currentLiability = Account::create([
+        'company_id' => $company->id,
+        'code' => '9910',
+        'name' => 'Line of Credit',
+        'subtype' => AccountSubtype::CurrentLiability,
+        'type' => AccountType::Liability,
+        'normal_balance' => AccountType::Liability->normalBalance(),
+    ]);
+    $otherLiability = Account::create([
+        'company_id' => $company->id,
+        'code' => '9920',
+        'name' => 'Other Liability',
+        'subtype' => AccountSubtype::OtherLiability,
+        'type' => AccountType::Liability,
+        'normal_balance' => AccountType::Liability->normalBalance(),
+    ]);
+
+    $page = Livewire::actingAs(actAsCompanyOwner($company))->test('pages::accounts.index', ['company' => $company]);
+
+    foreach ([$card, $otherAsset, $currentLiability, $longTermLiability, $otherLiability] as $account) {
+        $page->assertSeeHtml('href="'.route('banking.register', ['company' => $company->slug, 'account' => $account->id]).'"');
+    }
+
+    $page
+        ->assertSeeHtml('href="'.route('reports.general-ledger', ['company' => $company->slug, 'account' => $accountsPayable->id]).'"');
+    $page
+        ->assertSeeHtml('data-test="account-register-menu-item"')
+        ->assertSeeHtml('data-test="account-ledger-menu-item"');
+    expect(strpos($page->html(), 'data-test="account-register-menu-item"'))
+        ->toBeLessThan(strpos($page->html(), 'data-test="account-ledger-menu-item"'));
+
+    foreach ([$accountsReceivable, $undepositedFunds] as $controlAccount) {
+        Livewire::actingAs(actAsCompanyOwner($company))
+            ->test('pages::accounts.index', ['company' => $company])
+            ->set('search', $controlAccount->code)
+            ->assertSeeHtml('data-test="account-ledger-link"')
+            ->assertSeeHtml('data-test="account-ledger-menu-item"')
+            ->assertDontSeeHtml('data-test="account-register-link"')
+            ->assertDontSeeHtml('data-test="account-register-menu-item"')
+            ->assertSeeHtml('href="'.route('reports.general-ledger', ['company' => $company->slug, 'account' => $controlAccount->id]).'"');
+
+        Livewire::actingAs(actAsCompanyOwner($company))
+            ->test('pages::banking.register', ['company' => $company])
+            ->set('account_id', $controlAccount->id)
+            ->assertStatus(404);
+    }
+
+    Livewire::actingAs(actAsCompanyOwner($company))
+        ->test('pages::banking.register', ['company' => $company])
+        ->set('account_id', $otherAsset->id)
+        ->assertSeeText('Account register')
+        ->assertSeeText($otherAsset->displayName());
+
+    Livewire::actingAs(actAsCompanyOwner($company))
+        ->test('pages::banking.register', ['company' => $company])
+        ->set('account_id', $accountsPayable->id)
+        ->assertStatus(404);
 });
 
 it('persists the Include in transfers switch', function () {

@@ -21,13 +21,13 @@ new #[Title('Documentation — Accounting')] class extends Component {}; ?>
         </flux:text>
 
         <flux:text>
-            {{ __('Search by code or name, and switch on Show inactive to include accounts you no longer use. Code and Name always show, and Subtype and Balance are on by default. The Columns menu switches Subtype, Balance, Description, and Account ID (API) on and off — plus GIFI when your organization files a T2, T5013, or T2125, and Currency once multi-currency is on — and remembers your choice. Built-in accounts carry a System badge, mapped accounts a GIFI badge, and a parent account’s balance also shows an “incl. sub-accounts” total. An account’s code and name are links to the General Ledger filtered to that account; the row menu offers the same View ledger, plus Edit, Deactivate, and Merge….') }}
+            {{ __('Search by code or name, and switch on Show inactive to include accounts you no longer use. Code and Name always show, and Subtype and Balance are on by default. The Columns menu switches Subtype, Balance, Description, and Account ID (API) on and off — plus GIFI when your organization files a T2, T5013, or T2125, and Currency once multi-currency is on — and remembers your choice. Built-in accounts carry a System badge, mapped accounts a GIFI badge, and a parent account’s balance also shows an “incl. sub-accounts” total. Bank, credit-card, other asset, current liability, long-term liability, and other liability account codes and names open that account’s register, except Accounts Receivable and Undeposited Funds, which continue to open the General Ledger; Accounts Payable, Tax Payable, and other account types also open the General Ledger filtered to that account. The row menu offers View register followed by View ledger for register accounts, plus Edit, Deactivate, and Merge….') }}
         </flux:text>
 
         <x-docs.figure
             src="{{ asset('docs/screenshots/accounting/accounts.png') }}"
             alt="{{ __('The Chart of Accounts list grouped into Asset, Liability, Equity, Income, and Expense sections, with the search box, Show inactive switch, Columns menu, Import, and New account controls above it') }}"
-            caption="{{ __('The Chart of Accounts, grouped by type. Search, Show inactive, and the Columns menu sit above the list; every account code and name opens the General Ledger for that account.') }}"
+            caption="{{ __('The Chart of Accounts, grouped by type. Search, Show inactive, and the Columns menu sit above the list; asset account codes and names open their register, and other account types open the General Ledger.') }}"
         />
 
         <flux:text>
@@ -107,7 +107,7 @@ new #[Title('Documentation — Accounting')] class extends Component {}; ?>
         </x-docs.callout>
 
         <flux:text>
-            {{ __('Every screen that shows an account balance can take you to what made it up. On the Chart of Accounts, the code and name open the General Ledger for that account, which defaults to the start of your fiscal year through today. On the Balance Sheet, Income Statement, Statement of Operations, and Cash Flow Statement, the account names are links to a Transactions report for that account — the income-statement style reports pass along the report’s date range and any class, location, or fund filter, while the Balance Sheet shows everything from inception through its as-of date, because a balance sheet has no starting date.') }}
+            {{ __('Every screen that shows an account balance can take you to what made it up. On the Chart of Accounts, bank, credit-card, other asset, current liability, long-term liability, and other liability account codes and names open that account’s register, except Accounts Receivable and Undeposited Funds, which continue to open the General Ledger; Accounts Payable, Tax Payable, and other account types also open the General Ledger, which defaults to the start of your fiscal year through today. On the Balance Sheet, Income Statement, Statement of Operations, and Cash Flow Statement, the account names are links to a Transactions report for that account — the income-statement style reports pass along the report’s date range and any class, location, or fund filter, while the Balance Sheet shows everything from inception through its as-of date, because a balance sheet has no starting date.') }}
         </flux:text>
 
         {{-- ───────────────────────── Import accounts ───────────────────────── --}}

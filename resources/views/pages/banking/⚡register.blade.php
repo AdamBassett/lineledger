@@ -1,10 +1,12 @@
 <?php
 
+use App\Actions\Accounting\SaveJournalEntry;
 use App\Actions\Banking\RecordRegisterCredit;
 use App\Actions\Banking\SaveCheque;
 use App\Actions\Banking\SaveDeposit;
 use App\Actions\Purchasing\SaveExpense;
 use App\Enums\AccountSubtype;
+use App\Enums\AccountType;
 use App\Enums\Activity;
 use App\Enums\PermissionAction;
 use App\Livewire\Attributes\Requires;
@@ -18,6 +20,7 @@ use App\Services\Posting\ChequePoster;
 use App\Services\Posting\DepositPoster;
 use App\Services\Posting\DocumentNumberGenerator;
 use App\Services\Posting\ExpensePoster;
+use App\Services\Posting\JournalPoster;
 use App\Support\Access\CurrentViewer;
 use App\Support\Access\PayrollDetail;
 use App\Support\Access\PermissionSet;
@@ -90,7 +93,7 @@ new #[Title('Bank register')] class extends Component
         if (request('account')) {
             // Another organization's account (or a missing one) is a 404.
             $account = $this->companyAccount((int) request('account'));
-            abort_if($account === null, 404);
+            abort_if($account === null || ! $this->isRegisterAccount($account), 404);
 
             $this->account_id = $account->id;
         } else {
@@ -114,7 +117,8 @@ new #[Title('Bank register')] class extends Component
     {
         // account_id arrives from the browser: only one of the organization's
         // own accounts is accepted.
-        abort_if($this->account_id !== null && $this->companyAccount($this->account_id) === null, 404);
+        $account = $this->account_id !== null ? $this->companyAccount($this->account_id) : null;
+        abort_if($this->account_id !== null && ($account === null || ! $this->isRegisterAccount($account)), 404);
 
         unset($this->account);
         LastBankAccount::remember($this->company, $this->account_id);
@@ -157,6 +161,39 @@ new #[Title('Bank register')] class extends Component
     protected function companyAccount(int $id): ?Account
     {
         return Account::query()->whereBelongsTo($this->company)->find($id);
+    }
+
+    protected function isRegisterAccount(Account $account): bool
+    {
+        return ! in_array($account->subtype, [AccountSubtype::AccountsReceivable, AccountSubtype::UndepositedFunds], true)
+            && ($account->type === AccountType::Asset
+                || in_array($account->subtype, [
+                    AccountSubtype::Bank,
+                    AccountSubtype::CreditCard,
+                    AccountSubtype::CurrentLiability,
+                    AccountSubtype::LongTermLiability,
+                    AccountSubtype::OtherLiability,
+                ], true));
+    }
+
+    protected function isJournalRegisterAccount(?Account $account = null): bool
+    {
+        $account ??= $this->account;
+
+        return $account !== null
+            && $this->isRegisterAccount($account)
+            && ! in_array($account->subtype, [AccountSubtype::Bank, AccountSubtype::CreditCard], true);
+    }
+
+    protected function isLiabilityRegister(?Account $account = null): bool
+    {
+        $account ??= $this->account;
+
+        return $account !== null && in_array($account->subtype, [
+            AccountSubtype::CurrentLiability,
+            AccountSubtype::LongTermLiability,
+            AccountSubtype::OtherLiability,
+        ], true);
     }
 
     protected function linesQuery()
@@ -242,12 +279,21 @@ new #[Title('Bank register')] class extends Component
     protected function orderByAmount($query, string $side, string $dir): void
     {
         if (! $this->amounts?->foreign) {
-            $query->orderBy($side === 'payments' ? 'journal_lines.credit_cents' : 'journal_lines.debit_cents', $dir);
+            $paymentUsesDebit = $this->isLiabilityRegister();
+            $query->orderBy(
+                $side === 'payments'
+                    ? 'journal_lines.'.($paymentUsesDebit ? 'debit_cents' : 'credit_cents')
+                    : 'journal_lines.'.($paymentUsesDebit ? 'credit_cents' : 'debit_cents'),
+                $dir,
+            );
 
             return;
         }
 
         [$signed, $bindings] = $this->amounts->signedSql();
+        if ($this->isLiabilityRegister()) {
+            $signed = "-({$signed})";
+        }
         $amount = $side === 'payments'
             ? "CASE WHEN {$signed} < 0 THEN -{$signed} ELSE 0 END"
             : "CASE WHEN {$signed} > 0 THEN {$signed} ELSE 0 END";
@@ -325,6 +371,9 @@ new #[Title('Bank register')] class extends Component
         }
 
         [$signed, $bindings] = $this->amounts->signedSql();
+        if ($this->isLiabilityRegister()) {
+            $signed = "-({$signed})";
+        }
 
         // Each line's amount first, then the running sum over those, so the
         // window function only ever adds up a plain column.
@@ -371,12 +420,42 @@ new #[Title('Bank register')] class extends Component
             ->get(['id', 'code', 'name', 'subtype']);
     }
 
+    #[Computed]
+    public function registerAccounts()
+    {
+        $accounts = Account::query()
+            ->where(function ($query): void {
+                $query->where(function ($query): void {
+                    $query->where('type', AccountType::Asset->value)
+                        ->whereNotIn('subtype', [AccountSubtype::AccountsReceivable->value, AccountSubtype::UndepositedFunds->value]);
+                })
+                    ->orWhereIn('subtype', [
+                        AccountSubtype::CreditCard->value,
+                        AccountSubtype::CurrentLiability->value,
+                        AccountSubtype::LongTermLiability->value,
+                        AccountSubtype::OtherLiability->value,
+                    ]);
+            })
+            ->where('is_active', true)
+            ->orderBy('code')
+            ->get(['id', 'code', 'name', 'subtype']);
+
+        if ($this->account && ! $accounts->contains('id', $this->account->id)) {
+            $accounts->push($this->account);
+            $accounts = $accounts->sortBy('code')->values();
+        }
+
+        return $accounts;
+    }
+
     /**
      * What has cleared the bank so far, in the account's own currency.
      */
     public function clearedBalanceCents(): int
     {
-        return $this->amounts?->sum($this->linesQuery()->whereNotNull('cleared_at')) ?? 0;
+        $balance = $this->amounts?->sum($this->linesQuery()->whereNotNull('cleared_at')) ?? 0;
+
+        return $this->isLiabilityRegister() ? -$balance : $balance;
     }
 
     /**
@@ -384,7 +463,9 @@ new #[Title('Bank register')] class extends Component
      */
     public function ledgerBalanceCents(): int
     {
-        return $this->amounts?->sum($this->linesQuery()) ?? 0;
+        $balance = $this->amounts?->sum($this->linesQuery()) ?? 0;
+
+        return $this->isLiabilityRegister() ? -$balance : $balance;
     }
 
     /**
@@ -393,9 +474,11 @@ new #[Title('Bank register')] class extends Component
      */
     public function homeLedgerBalanceCents(): int
     {
-        return (int) $this->linesQuery()
+        $balance = (int) $this->linesQuery()
             ->selectRaw('COALESCE(SUM(debit_cents - credit_cents), 0) AS bal')
             ->value('bal');
+
+        return $this->isLiabilityRegister() ? -$balance : $balance;
     }
 
     #[Computed]
@@ -423,7 +506,8 @@ new #[Title('Bank register')] class extends Component
         return match ($this->account?->subtype) {
             AccountSubtype::Bank => $this->viewerPermissions->allows(Activity::Deposits, PermissionAction::Create),
             AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
-            default => false,
+            default => $this->isJournalRegisterAccount()
+                && $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
         };
     }
 
@@ -434,7 +518,8 @@ new #[Title('Bank register')] class extends Component
         return match ($this->account?->subtype) {
             AccountSubtype::Bank => $this->canCreateInlineCheque(),
             AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Expenses, PermissionAction::Create),
-            default => false,
+            default => $this->isJournalRegisterAccount()
+                && $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
         };
     }
 
@@ -590,6 +675,8 @@ new #[Title('Bank register')] class extends Component
         DepositPoster $depositPoster,
         ExpensePoster $expensePoster,
         RecordRegisterCredit $recordRegisterCredit,
+        SaveJournalEntry $saveJournalEntry,
+        JournalPoster $journalPoster,
     ): void {
         $hasPayment = filled($this->inlinePayment);
         $hasDeposit = filled($this->inlineDeposit);
@@ -624,8 +711,8 @@ new #[Title('Bank register')] class extends Component
         ]);
 
         $registerAccount = $this->account;
-        if (! $registerAccount || ! $registerAccount->is_active || ! in_array($registerAccount->subtype, [AccountSubtype::Bank, AccountSubtype::CreditCard], true)) {
-            $this->addError('inlineEntry', __('Select an active bank or credit-card account.'));
+        if (! $registerAccount || ! $registerAccount->is_active || ! $this->isRegisterAccount($registerAccount)) {
+            $this->addError('inlineEntry', __('Select an active register account.'));
 
             return;
         }
@@ -698,10 +785,12 @@ new #[Title('Bank register')] class extends Component
             return;
         }
 
-        $isCheque = $hasPayment && ! $isCreditCard;
+        $isBank = $registerAccount->subtype === AccountSubtype::Bank;
+        $isCheque = $hasPayment && $isBank;
         $isExpense = $hasPayment && $isCreditCard;
-        $isDeposit = $hasDeposit && ! $isCreditCard;
+        $isDeposit = $hasDeposit && $isBank;
         $isCardCredit = $hasDeposit && $isCreditCard;
+        $isJournalEntry = $this->isJournalRegisterAccount($registerAccount);
         $memo = trim((string) ($validated['inlineMemo'] ?? '')) ?: null;
         $payee = trim((string) ($validated['inlinePayee'] ?? '')) ?: null;
 
@@ -711,6 +800,10 @@ new #[Title('Bank register')] class extends Component
                 $isExpense,
                 $isDeposit,
                 $isCardCredit,
+                $isJournalEntry,
+                $hasPayment,
+                $hasDeposit,
+                $amount,
                 $sourceLines,
                 $registerAccount,
                 $validated,
@@ -720,6 +813,8 @@ new #[Title('Bank register')] class extends Component
                 $depositPoster,
                 $expensePoster,
                 $recordRegisterCredit,
+                $saveJournalEntry,
+                $journalPoster,
             ): void {
                 if ($isCheque) {
                     $cheque = app(SaveCheque::class)->handle([
@@ -770,6 +865,38 @@ new #[Title('Bank register')] class extends Component
                         $validated['inlineDate'],
                         $memo,
                     );
+
+                    return;
+                }
+
+                if ($isJournalEntry) {
+                    $isLiability = $this->isLiabilityRegister($registerAccount);
+                    $registerDebit = ($isLiability ? $hasPayment : $hasDeposit) ? $amount->cents : 0;
+                    $registerCredit = ($isLiability ? $hasDeposit : $hasPayment) ? $amount->cents : 0;
+                    $entryMemo = collect([$payee, $memo])->filter()->implode(' — ');
+                    $journalLines = [[
+                        'account_id' => $registerAccount->id,
+                        'debit_cents' => $registerDebit,
+                        'credit_cents' => $registerCredit,
+                        'memo' => $memo ?? $payee,
+                    ]];
+
+                    foreach ($sourceLines as $sourceLine) {
+                        $journalLines[] = [
+                            'account_id' => $sourceLine['account_id'],
+                            'debit_cents' => $registerCredit > 0 ? $sourceLine['amount_cents'] : 0,
+                            'credit_cents' => $registerDebit > 0 ? $sourceLine['amount_cents'] : 0,
+                            'memo' => $sourceLine['memo'],
+                        ];
+                    }
+
+                    $entry = $saveJournalEntry->handle([
+                        'entry_date' => $validated['inlineDate'],
+                        'memo' => $entryMemo ?: null,
+                        'lines' => $journalLines,
+                    ]);
+
+                    $journalPoster->post($entry);
                 }
             });
         } catch (\RuntimeException $e) {
@@ -784,6 +911,7 @@ new #[Title('Bank register')] class extends Component
             $isCheque => __('Cheque posted.'),
             $isExpense => __('Credit-card charge posted.'),
             $isDeposit => __('Deposit posted.'),
+            $isJournalEntry => __('Register entry posted.'),
             default => __('Credit-card credit recorded.'),
         });
 
@@ -796,11 +924,15 @@ new #[Title('Bank register')] class extends Component
         $foreignCurrency = $this->foreignCurrency();
         $amounts = $this->amounts;
         $creditCardRegister = $this->account?->subtype === \App\Enums\AccountSubtype::CreditCard;
+        $additionalRegister = $this->account
+            && ! in_array($this->account->subtype, [AccountSubtype::AccountsReceivable, AccountSubtype::UndepositedFunds, AccountSubtype::Bank, AccountSubtype::CreditCard], true)
+            && ($this->account->type === AccountType::Asset || $this->isLiabilityRegister());
+        $liabilityRegister = $this->isLiabilityRegister();
     @endphp
 
     <div class="mb-6 flex flex-wrap items-end justify-between gap-4">
         <div>
-            <flux:heading size="xl" level="1">{{ __('Bank register') }}</flux:heading>
+            <flux:heading size="xl" level="1">{{ $additionalRegister ? __('Account register') : __('Bank register') }}</flux:heading>
             <flux:subheading>{{ __(':label. Cleared rows are ticked off during reconciliation.', ['label' => $company->jurisdiction->chequeLabel('checkbook')]) }}</flux:subheading>
             @if ($foreignCurrency)
                 <flux:text class="mt-1 text-sm" data-test="account-currency-notice">{{ __('Amounts are in :currency, the currency of this account and its statements.', ['currency' => $foreignCurrency]) }}</flux:text>
@@ -809,7 +941,7 @@ new #[Title('Bank register')] class extends Component
 
         <div class="flex items-end gap-3">
             <flux:select wire:model.live="account_id" :label="__('Account')" class="min-w-[260px]">
-                @foreach ($this->bankAccounts as $opt)
+                @foreach ($this->registerAccounts as $opt)
                     <flux:select.option :value="$opt->id">{{ $opt->code }} — {{ $opt->displayName() }}</flux:select.option>
                 @endforeach
             </flux:select>
@@ -893,15 +1025,19 @@ new #[Title('Bank register')] class extends Component
                         </td>
                         @if ($foreignCurrency)
                             <td class="w-32 px-2 py-2 text-right font-mono whitespace-nowrap">
-                                @if ($amounts->isOnSide($line, 'payments'))
+                                @php $paymentSide = $liabilityRegister ? 'deposits' : 'payments'; @endphp
+                                @if ($amounts->isOnSide($line, $paymentSide))
                                     @if ($amounts->isMissing($line))
                                         <flux:icon name="exclamation-triangle" variant="micro" class="inline size-4 text-amber-600" title="{{ __('No :currency amount was recorded for this transaction, so it counts as 0.00 here. Its home value is :amount.', ['currency' => $foreignCurrency, 'amount' => number_format(abs((int) $line->debit_cents - (int) $line->credit_cents) / 100, 2).' '.$company->currency_code]) }}" data-test="missing-account-amount" />
                                     @endif
-                                    {{ number_format($amounts->sideCents($line, 'payments') / 100, 2) }}
+                                    {{ number_format($amounts->sideCents($line, $paymentSide) / 100, 2) }}
                                 @endif
                             </td>
                         @else
-                            <td class="w-32 px-2 py-2 text-right font-mono">{{ $line->credit_cents > 0 ? number_format($line->credit_cents / 100, 2) : '' }}</td>
+                            <td class="w-32 px-2 py-2 text-right font-mono">
+                                @php $paymentCents = $liabilityRegister ? $line->debit_cents : $line->credit_cents; @endphp
+                                {{ $paymentCents > 0 ? number_format($paymentCents / 100, 2) : '' }}
+                            </td>
                         @endif
                         <td class="px-3 py-2 text-center">
                             @if ($line->cleared_at)
@@ -914,22 +1050,35 @@ new #[Title('Bank register')] class extends Component
                         </td>
                         @if ($foreignCurrency)
                             <td class="w-32 px-2 py-2 text-right font-mono whitespace-nowrap">
-                                @if ($amounts->isOnSide($line, 'deposits'))
+                                @php $depositSide = $liabilityRegister ? 'payments' : 'deposits'; @endphp
+                                @if ($amounts->isOnSide($line, $depositSide))
                                     @if ($amounts->isMissing($line))
                                         <flux:icon name="exclamation-triangle" variant="micro" class="inline size-4 text-amber-600" title="{{ __('No :currency amount was recorded for this transaction, so it counts as 0.00 here. Its home value is :amount.', ['currency' => $foreignCurrency, 'amount' => number_format(abs((int) $line->debit_cents - (int) $line->credit_cents) / 100, 2).' '.$company->currency_code]) }}" data-test="missing-account-amount" />
                                     @endif
-                                    {{ number_format($amounts->sideCents($line, 'deposits') / 100, 2) }}
+                                    {{ number_format($amounts->sideCents($line, $depositSide) / 100, 2) }}
                                 @endif
                             </td>
                         @else
-                            <td class="w-32 px-2 py-2 text-right font-mono">{{ $line->debit_cents > 0 ? number_format($line->debit_cents / 100, 2) : '' }}</td>
+                            <td class="w-32 px-2 py-2 text-right font-mono">
+                                @php $depositCents = $liabilityRegister ? $line->credit_cents : $line->debit_cents; @endphp
+                                {{ $depositCents > 0 ? number_format($depositCents / 100, 2) : '' }}
+                            </td>
                         @endif
                         <td class="px-3 py-2 text-right font-mono" data-test="register-balance">{{ number_format(($this->runningBalances[$line->id] ?? 0) / 100, 2) }}</td>
                     </tr>
                 @empty
                     <tr><td colspan="7" class="px-3 py-8 text-center text-muted-foreground">{{ __('No transactions on this account.') }}</td></tr>
                 @endforelse
-                @if (in_array($this->account?->subtype, [\App\Enums\AccountSubtype::Bank, \App\Enums\AccountSubtype::CreditCard], true) && ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit()))
+                @if ($this->account
+                    && ! in_array($this->account->subtype, [AccountSubtype::AccountsReceivable, AccountSubtype::UndepositedFunds], true)
+                    && ($this->account->type === AccountType::Asset
+                        || in_array($this->account->subtype, [
+                            AccountSubtype::CreditCard,
+                            AccountSubtype::CurrentLiability,
+                            AccountSubtype::LongTermLiability,
+                            AccountSubtype::OtherLiability,
+                        ], true))
+                    && ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit()))
                     <tr data-test="register-inline-entry" class="bg-muted/30 align-top">
                         <td class="px-2 py-2">
                             <div class="space-y-2">

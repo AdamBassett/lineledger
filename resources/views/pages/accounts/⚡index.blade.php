@@ -1047,17 +1047,29 @@ new #[Title('Chart of Accounts')] class extends Component {
                                     $account = $row['account'];
                                     $depth = $row['depth'];
                                     $rollup = $this->rollups[$account->id] ?? null;
-                                    $ledgerUrl = route('reports.general-ledger', ['company' => $company->slug, 'account' => $account->id]);
+                                    $hasRegister = ! in_array($account->subtype, [AccountSubtype::AccountsReceivable, AccountSubtype::UndepositedFunds], true)
+                                        && ($account->type === AccountType::Asset
+                                            || in_array($account->subtype, [
+                                                AccountSubtype::Bank,
+                                                AccountSubtype::CreditCard,
+                                                AccountSubtype::CurrentLiability,
+                                                AccountSubtype::LongTermLiability,
+                                                AccountSubtype::OtherLiability,
+                                            ], true));
+                                    $accountUrl = $hasRegister
+                                        ? route('banking.register', ['company' => $company->slug, 'account' => $account->id])
+                                        : route('reports.general-ledger', ['company' => $company->slug, 'account' => $account->id]);
+                                    $accountLinkLabel = $hasRegister ? __('View register') : __('View ledger');
                                 @endphp
                                 <tr class="@if(! $account->is_active) opacity-50 @endif" data-test="account-row">
                                     <td class="px-4 py-2 font-mono" @if ($depth > 0) style="padding-left: {{ 1 + $depth * 1.25 }}rem" @endif>
-                                        <a href="{{ $ledgerUrl }}" wire:navigate class="hover:underline" title="{{ __('View ledger') }}" data-test="account-ledger-link">{{ $account->code }}</a>
+                                        <a href="{{ $accountUrl }}" wire:navigate class="hover:underline" title="{{ $accountLinkLabel }}" data-test="{{ $hasRegister ? 'account-register-link' : 'account-ledger-link' }}">{{ $account->code }}</a>
                                     </td>
                                     <td class="px-4 py-2">
                                         @if ($depth > 0)
                                             <span class="me-1 text-muted-foreground" aria-hidden="true">&rsaquo;</span>
                                         @endif
-                                        <a href="{{ $ledgerUrl }}" wire:navigate class="hover:underline" title="{{ __('View ledger') }}">{{ $account->displayName() }}</a>
+                                        <a href="{{ $accountUrl }}" wire:navigate class="hover:underline" title="{{ $accountLinkLabel }}">{{ $account->displayName() }}</a>
                                         @if ($account->is_system)
                                             <flux:badge color="zinc" size="sm" class="ms-2">{{ __('System') }}</flux:badge>
                                         @endif
@@ -1094,7 +1106,10 @@ new #[Title('Chart of Accounts')] class extends Component {
                                         <flux:dropdown align="end">
                                             <flux:button variant="ghost" size="sm" icon="ellipsis-horizontal" />
                                             <flux:menu>
-                                                <flux:menu.item icon="document-text" :href="$ledgerUrl" wire:navigate>{{ __('View ledger') }}</flux:menu.item>
+                                                @if ($hasRegister)
+                                                    <flux:menu.item icon="document-text" :href="$accountUrl" wire:navigate data-test="account-register-menu-item">{{ __('View register') }}</flux:menu.item>
+                                                @endif
+                                                <flux:menu.item icon="document-text" :href="route('reports.general-ledger', ['company' => $company->slug, 'account' => $account->id])" wire:navigate data-test="account-ledger-menu-item">{{ __('View ledger') }}</flux:menu.item>
                                                 <flux:menu.item icon="pencil" wire:click="openEdit({{ $account->id }})" data-test="account-edit">{{ __('Edit') }}</flux:menu.item>
                                                 @unless ($account->is_system)
                                                     @callable($this, 'toggleActive')

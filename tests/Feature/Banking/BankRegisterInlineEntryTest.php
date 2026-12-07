@@ -105,6 +105,122 @@ it('shows a blank entry row in a credit-card register with card transaction labe
         ->assertSeeText('Credit');
 });
 
+it('records a journal entry from an other-asset register', function () {
+    $account = Account::create([
+        'company_id' => $this->company->id,
+        'code' => '1590',
+        'name' => 'Security Deposit',
+        'subtype' => AccountSubtype::OtherAsset,
+        'type' => AccountSubtype::OtherAsset->type(),
+        'normal_balance' => AccountSubtype::OtherAsset->type()->normalBalance(),
+    ]);
+
+    inlineRegisterFor($this, $account->id)
+        ->assertSeeText('Account register')
+        ->assertSeeHtml('data-test="register-inline-entry"')
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->income->id)
+        ->set('inlineDeposit', '75.00')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $entry = JournalEntry::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+    $assetLine = $entry->lines()->where('account_id', $account->id)->firstOrFail();
+    $incomeLine = $entry->lines()->where('account_id', $this->income->id)->firstOrFail();
+
+    expect($entry->isPosted())->toBeTrue()
+        ->and((int) $assetLine->debit_cents)->toBe(7500)
+        ->and((int) $assetLine->credit_cents)->toBe(0)
+        ->and((int) $incomeLine->credit_cents)->toBe(7500);
+});
+
+it('records liability payments as debits in a long-term liability register', function () {
+    $account = Account::create([
+        'company_id' => $this->company->id,
+        'code' => '2600',
+        'name' => 'Equipment Loan',
+        'subtype' => AccountSubtype::LongTermLiability,
+        'type' => AccountSubtype::LongTermLiability->type(),
+        'normal_balance' => AccountSubtype::LongTermLiability->type()->normalBalance(),
+    ]);
+
+    inlineRegisterFor($this, $account->id)
+        ->assertSeeText('Account register')
+        ->assertSeeHtml('data-test="register-inline-entry"')
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->set('inlinePayment', '125.00')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $entry = JournalEntry::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+    $liabilityLine = $entry->lines()->where('account_id', $account->id)->firstOrFail();
+    $offsetLine = $entry->lines()->where('account_id', $this->expense->id)->firstOrFail();
+
+    expect($entry->isPosted())->toBeTrue()
+        ->and((int) $liabilityLine->debit_cents)->toBe(12500)
+        ->and((int) $liabilityLine->credit_cents)->toBe(0)
+        ->and((int) $offsetLine->credit_cents)->toBe(12500);
+
+    inlineRegisterFor($this, $account->id)
+        ->set('inlineDate', '2026-01-16')
+        ->set('inlineAccountId', $this->income->id)
+        ->set('inlineDeposit', '80.00')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors()
+        ->assertSeeHtml('data-test="register-balance">-45.00');
+
+    $depositEntry = JournalEntry::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+    $liabilityDepositLine = $depositEntry->lines()->where('account_id', $account->id)->firstOrFail();
+    $incomeDepositLine = $depositEntry->lines()->where('account_id', $this->income->id)->firstOrFail();
+
+    expect($depositEntry->isPosted())->toBeTrue()
+        ->and((int) $liabilityDepositLine->credit_cents)->toBe(8000)
+        ->and((int) $liabilityDepositLine->debit_cents)->toBe(0)
+        ->and((int) $incomeDepositLine->debit_cents)->toBe(8000);
+});
+
+it('records balanced entries in current and other liability registers', function () {
+    foreach ([
+        [AccountSubtype::CurrentLiability, '9910', 'Line of Credit', 'payment', 2000, -20],
+        [AccountSubtype::OtherLiability, '9920', 'Other Liability', 'deposit', 8000, 80],
+    ] as [$subtype, $code, $name, $side, $amountCents, $balance]) {
+        $account = Account::create([
+            'company_id' => $this->company->id,
+            'code' => $code,
+            'name' => $name,
+            'subtype' => $subtype,
+            'type' => $subtype->type(),
+            'normal_balance' => $subtype->type()->normalBalance(),
+        ]);
+
+        $component = inlineRegisterFor($this, $account->id)
+            ->assertSeeText('Account register')
+            ->assertSeeHtml('data-test="register-inline-entry"')
+            ->set('inlineDate', '2026-01-15')
+            ->set('inlineAccountId', $side === 'payment' ? $this->expense->id : $this->income->id)
+            ->set($side === 'payment' ? 'inlinePayment' : 'inlineDeposit', number_format($amountCents / 100, 2))
+            ->call('saveInlineEntry')
+            ->assertHasNoErrors()
+            ->call('sortBy', 'payment')
+            ->assertSeeHtml('data-test="register-balance">'.number_format($balance, 2));
+
+        $entry = JournalEntry::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+        $registerLine = $entry->lines()->where('account_id', $account->id)->firstOrFail();
+        $offsetLine = $entry->lines()->where('account_id', $side === 'payment' ? $this->expense->id : $this->income->id)->firstOrFail();
+
+        if ($side === 'payment') {
+            expect((int) $registerLine->debit_cents)->toBe($amountCents)
+                ->and((int) $offsetLine->credit_cents)->toBe($amountCents);
+        } else {
+            expect((int) $registerLine->credit_cents)->toBe($amountCents)
+                ->and((int) $offsetLine->debit_cents)->toBe($amountCents);
+        }
+
+        expect($entry->isPosted())->toBeTrue();
+    }
+});
+
 it('creates and posts an expense when an amount is entered in a card Charge column', function () {
     inlineRegisterFor($this, $this->card->id)
         ->set('inlineDate', '2026-01-15')
