@@ -121,8 +121,8 @@ Gotchas learned the hard way:
 - A new deposit's receipt picker starts **unticked**. Tick REC-000001 before capturing figure 23,
   or the deposit total reads $0.00. The picker sorts and has an Export menu; leave the default
   sort for the capture.
-- The bank register is **read-only**: no Clear all / Unclear all, no statement-balance or
-  difference tiles, rows can't be ticked. Figure 24 is the two tiles (Ledger balance, Cleared
+- The bank register has no Clear all / Unclear all, no statement-balance or difference tiles,
+  and rows can't be ticked there. Figure 24 is the two tiles (Ledger balance, Cleared
   balance) plus the deposit row, and a green tick only appears once the reconciliation clears it.
 - **Reconcile flow.** Bank register → *Actions → Reconcile* opens the Reconcile page; its
   **Reconcile** button opens *Begin reconciliation* (the service-charge account pre-selects

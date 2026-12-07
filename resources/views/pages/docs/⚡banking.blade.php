@@ -19,6 +19,9 @@ new #[Title('Documentation — Banking')] class extends Component {}; ?>
         <flux:text>
             {{ __('The register is a chequebook-style view of one bank account: every transaction that hit it, newest first, with payments and deposits in separate columns and a running Balance after each line. Click any column heading to sort by it, and click again to reverse it; the Balance column always reflects date order, so it stays right however you sort. Long registers show 50 rows a page. Use it to confirm a payment cleared, drill into an entry, or spot a duplicate before you reconcile. Open Banking → Bank register from the sidebar and pick an account from the Account selector at the top. The Memo column shows each document’s own memo — “Deposit: August 2026 Interac Deposits” rather than a bare “Deposit” — so you can tell which row is which without opening it. The Actions menu in the top-right is your gateway to the rest of Banking — Reconcile, Import statement, and Bank rules all open from there.') }}
         </flux:text>
+        <flux:text>
+            {{ __('The blank row at the bottom lets you add a transaction to a bank or credit-card register without opening Actions. Choose a category account, enter the date and optional payee or memo, then enter an amount in only one amount column. In a bank register, Payment creates and posts a cheque and Deposit creates and posts a deposit. In a credit-card register, Charge creates and posts an expense paid by the card, while Credit records a posted journal entry that reduces the card balance. The matching Create permission is required: cheques or deposits for bank entries, expenses or journal entries for card entries.') }}
+        </flux:text>
 
         <x-docs.figure
             src="{{ asset('docs/screenshots/banking/register.png') }}"
@@ -27,7 +30,7 @@ new #[Title('Documentation — Banking')] class extends Component {}; ?>
         />
 
         <flux:text>
-            {{ __('The register is read-only: a green tick means the row has been cleared, and rows are ticked off during reconciliation rather than here, so there is nothing to keep in step by hand. Toggle Show cleared to hide the rows you have already accounted for. A voided cheque and the reversing entry its void posted are greyed out with a void mark instead of a box: they cancel each other out and never reach the bank, so they are not waiting to clear, and hiding cleared rows hides them too. When you are ready to work through the statement, choose Reconcile from the Actions menu.') }}
+            {{ __('Existing rows are not edited or cleared in the register: a green tick means the row has been cleared, and rows are ticked off during reconciliation rather than here, so there is nothing to keep in step by hand. Toggle Show cleared to hide the rows you have already accounted for. A voided cheque and the reversing entry its void posted are greyed out with a void mark instead of a box: they cancel each other out and never reach the bank, so they are not waiting to clear, and hiding cleared rows hides them too. When you are ready to work through the statement, choose Reconcile from the Actions menu.') }}
         </flux:text>
 
         {{-- ───────────────────────── Import a statement ───────────────────────── --}}

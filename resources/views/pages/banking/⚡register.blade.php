@@ -1,24 +1,40 @@
 <?php
 
+use App\Actions\Banking\RecordRegisterCredit;
+use App\Actions\Banking\SaveCheque;
+use App\Actions\Banking\SaveDeposit;
+use App\Actions\Purchasing\SaveExpense;
 use App\Enums\AccountSubtype;
+use App\Enums\Activity;
+use App\Enums\PermissionAction;
+use App\Livewire\Attributes\Requires;
 use App\Models\Account;
 use App\Models\Company;
 use App\Models\JournalEntry;
 use App\Models\JournalLine;
+use App\Rules\MoneyString;
 use App\Services\Banking\AccountCurrencyAmounts;
+use App\Services\Posting\ChequePoster;
+use App\Services\Posting\DepositPoster;
+use App\Services\Posting\DocumentNumberGenerator;
+use App\Services\Posting\ExpensePoster;
 use App\Support\Access\CurrentViewer;
 use App\Support\Access\PayrollDetail;
 use App\Support\Access\PermissionSet;
 use App\Support\Banking\LastBankAccount;
+use App\Support\Money;
 use App\Support\Preferences\UserPreferences;
+use Flux\Flux;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Title;
 use Livewire\Attributes\Url;
 use Livewire\Component;
 use Livewire\WithPagination;
 
-new #[Title('Bank register')] class extends Component {
+new #[Title('Bank register')] class extends Component
+{
     use WithPagination;
 
     /** Sortable columns => the direction a first click sorts in. */
@@ -42,6 +58,18 @@ new #[Title('Bank register')] class extends Component {
     public string $sortDir = 'desc';
 
     public ?int $account_id = null;
+
+    public string $inlineDate = '';
+
+    public ?int $inlineAccountId = null;
+
+    public string $inlinePayee = '';
+
+    public string $inlineMemo = '';
+
+    public string $inlinePayment = '';
+
+    public string $inlineDeposit = '';
 
     public bool $showCleared = true;
 
@@ -72,6 +100,7 @@ new #[Title('Bank register')] class extends Component {
         LastBankAccount::remember($company, $this->account_id);
 
         $this->showCleared = (bool) UserPreferences::get($company, 'banking.register.show_cleared', true);
+        $this->inlineDate = $company->currentDateTime()->toDateString();
     }
 
     public function updatedAccountId(): void
@@ -155,7 +184,7 @@ new #[Title('Bank register')] class extends Component {
     public function lines()
     {
         return $this->linesQuery()
-            ->with(['journalEntry'])
+            ->with(['contact', 'journalEntry.source', 'journalEntry.lines.account', 'journalEntry.lines.contact'])
             // Hiding cleared rows leaves what is still outstanding, and a
             // voided cheque and its reversal never are: neither reaches the bank.
             ->when(! $this->showCleared, fn ($q) => $q->whereNull('cleared_at')->withoutUnsettledVoids())
@@ -235,6 +264,41 @@ new #[Title('Bank register')] class extends Component {
     public function lineMemo(JournalLine $line): ?string
     {
         return $this->hidesLine($line) ? PayrollDetail::label() : ($line->memo ?? $line->journalEntry?->memo);
+    }
+
+    /** The transaction's payee, or its associated contacts when unnamed. */
+    public function linePayee(JournalLine $line): ?string
+    {
+        if ($this->hidesLine($line)) {
+            return PayrollDetail::label();
+        }
+
+        $sourcePayee = trim((string) $line->journalEntry?->source?->getAttribute('payee_name'));
+        if ($sourcePayee !== '') {
+            return $sourcePayee;
+        }
+
+        return $line->journalEntry?->lines
+            ->map(fn (JournalLine $entryLine) => $entryLine->contact?->display_name)
+            ->filter(fn (?string $name) => filled($name))
+            ->unique()
+            ->implode(', ') ?: null;
+    }
+
+    /** The transaction's offset account(s), excluding the register account. */
+    public function lineAccounts(JournalLine $line): ?string
+    {
+        if ($this->hidesLine($line)) {
+            return null;
+        }
+
+        return $line->journalEntry?->lines
+            ->reject(fn (JournalLine $entryLine) => (int) $entryLine->account_id === (int) $line->account_id)
+            ->map(fn (JournalLine $entryLine) => $entryLine->account)
+            ->filter()
+            ->map(fn (Account $account) => trim($account->code.' — '.$account->displayName()))
+            ->unique()
+            ->implode(', ') ?: null;
     }
 
     /**
@@ -326,12 +390,228 @@ new #[Title('Bank register')] class extends Component {
             ->selectRaw('COALESCE(SUM(debit_cents - credit_cents), 0) AS bal')
             ->value('bal');
     }
+
+    #[Computed]
+    public function inlineCategoryAccounts()
+    {
+        return Account::query()
+            ->where('is_active', true)
+            ->when($this->account_id !== null, fn ($query) => $query->whereKeyNot($this->account_id))
+            ->selectableForItemAccount()
+            ->orderBy('code')
+            ->get(['id', 'code', 'name']);
+    }
+
+    public function canCreateInlineCheque(): bool
+    {
+        $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+
+        return $this->viewerPermissions->allows(Activity::Cheques, PermissionAction::Create);
+    }
+
+    public function canCreateInlineDeposit(): bool
+    {
+        $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+
+        return match ($this->account?->subtype) {
+            AccountSubtype::Bank => $this->viewerPermissions->allows(Activity::Deposits, PermissionAction::Create),
+            AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
+            default => false,
+        };
+    }
+
+    public function canCreateInlinePayment(): bool
+    {
+        $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+
+        return match ($this->account?->subtype) {
+            AccountSubtype::Bank => $this->canCreateInlineCheque(),
+            AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Expenses, PermissionAction::Create),
+            default => false,
+        };
+    }
+
+    #[Requires([Activity::Cheques, Activity::Deposits, Activity::Expenses, Activity::Journal], PermissionAction::Create)]
+    public function saveInlineEntry(
+        ChequePoster $chequePoster,
+        DepositPoster $depositPoster,
+        ExpensePoster $expensePoster,
+        RecordRegisterCredit $recordRegisterCredit,
+    ): void {
+        $hasPayment = filled($this->inlinePayment);
+        $hasDeposit = filled($this->inlineDeposit);
+        $isCreditCard = $this->account?->subtype === AccountSubtype::CreditCard;
+
+        if ($hasPayment === $hasDeposit) {
+            $this->addError('inlineEntry', __('Enter an amount in either :payment or :credit, but not both.', [
+                'payment' => $isCreditCard ? __('Charge') : __('Payment'),
+                'credit' => $isCreditCard ? __('Credit') : __('Deposit'),
+            ]));
+
+            return;
+        }
+
+        abort_unless($hasPayment ? $this->canCreateInlinePayment() : $this->canCreateInlineDeposit(), 403);
+
+        $validated = $this->validate([
+            'inlineDate' => ['required', 'date'],
+            'inlineAccountId' => [
+                'required',
+                'integer',
+                Rule::exists('accounts', 'id')
+                    ->where('company_id', $this->company->id)
+                    ->where('is_active', true),
+            ],
+            'inlinePayee' => ['nullable', 'string', 'max:255'],
+            'inlineMemo' => ['nullable', 'string'],
+            'inlinePayment' => ['nullable', 'string', new MoneyString],
+            'inlineDeposit' => ['nullable', 'string', new MoneyString],
+        ]);
+
+        $registerAccount = $this->account;
+        if (! $registerAccount || ! $registerAccount->is_active || ! in_array($registerAccount->subtype, [AccountSubtype::Bank, AccountSubtype::CreditCard], true)) {
+            $this->addError('inlineEntry', __('Select an active bank or credit-card account.'));
+
+            return;
+        }
+
+        $categoryAccount = Account::query()
+            ->where('is_active', true)
+            ->whereKeyNot($registerAccount->id)
+            ->selectableForItemAccount()
+            ->find((int) $validated['inlineAccountId']);
+
+        if (! $categoryAccount) {
+            $this->addError('inlineAccountId', __('Choose an active account that can be used on a transaction line.'));
+
+            return;
+        }
+
+        $amount = Money::fromString($hasPayment ? $validated['inlinePayment'] : $validated['inlineDeposit']);
+        if ($amount->cents <= 0) {
+            $this->addError($hasPayment ? 'inlinePayment' : 'inlineDeposit', __('Enter an amount greater than zero.'));
+
+            return;
+        }
+
+        $isCheque = $hasPayment && ! $isCreditCard;
+        $isExpense = $hasPayment && $isCreditCard;
+        $isDeposit = $hasDeposit && ! $isCreditCard;
+        $isCardCredit = $hasDeposit && $isCreditCard;
+        $memo = trim((string) ($validated['inlineMemo'] ?? '')) ?: null;
+        $payee = trim((string) ($validated['inlinePayee'] ?? '')) ?: null;
+
+        try {
+            DB::transaction(function () use (
+                $isCheque,
+                $isExpense,
+                $isDeposit,
+                $isCardCredit,
+                $amount,
+                $registerAccount,
+                $categoryAccount,
+                $validated,
+                $memo,
+                $payee,
+                $chequePoster,
+                $depositPoster,
+                $expensePoster,
+                $recordRegisterCredit,
+            ): void {
+                if ($isCheque) {
+                    $cheque = app(SaveCheque::class)->handle([
+                        'bank_account_id' => $registerAccount->id,
+                        'cheque_no' => app(DocumentNumberGenerator::class)->nextChequeNumber($this->company, $registerAccount->id),
+                        'cheque_date' => $validated['inlineDate'],
+                        'payee_name' => $payee,
+                        'memo' => $memo,
+                        'lines' => [[
+                            'account_id' => $categoryAccount->id,
+                            'description' => $memo,
+                            'amount_cents' => $amount->cents,
+                        ]],
+                    ]);
+
+                    $chequePoster->post($cheque);
+
+                    return;
+                }
+
+                if ($isExpense) {
+                    $expense = app(SaveExpense::class)->handle([
+                        'payment_account_id' => $registerAccount->id,
+                        'expense_date' => $validated['inlineDate'],
+                        'payee_name' => $payee,
+                        'memo' => $memo,
+                        'lines' => [[
+                            'account_id' => $categoryAccount->id,
+                            'description' => $memo,
+                            'amount_cents' => $amount->cents,
+                        ]],
+                    ]);
+
+                    $expensePoster->post($expense);
+
+                    return;
+                }
+
+                if ($isDeposit) {
+                    $deposit = app(SaveDeposit::class)->handle([
+                        'bank_account_id' => $registerAccount->id,
+                        'deposit_date' => $validated['inlineDate'],
+                        'memo' => $memo,
+                        'lines' => [[
+                            'account_id' => $categoryAccount->id,
+                            'description' => $memo,
+                            'amount_cents' => $amount->cents,
+                        ]],
+                    ]);
+
+                    $depositPoster->post($deposit);
+
+                    return;
+                }
+
+                if ($isCardCredit) {
+                    $recordRegisterCredit->handle(
+                        $registerAccount,
+                        $categoryAccount->id,
+                        $validated['inlineDate'],
+                        $amount->cents,
+                        $memo,
+                    );
+                }
+            });
+        } catch (\RuntimeException $e) {
+            $this->addError('inlineEntry', $e->getMessage());
+            Flux::toast(variant: 'danger', text: $e->getMessage());
+
+            return;
+        }
+
+        LastBankAccount::remember($this->company, $registerAccount->id);
+        Flux::toast(variant: 'success', text: match (true) {
+            $isCheque => __('Cheque posted.'),
+            $isExpense => __('Credit-card charge posted.'),
+            $isDeposit => __('Deposit posted.'),
+            default => __('Credit-card credit recorded.'),
+        });
+
+        $this->inlineDate = $this->company->currentDateTime()->toDateString();
+        $this->inlineAccountId = null;
+        $this->inlinePayee = '';
+        $this->inlineMemo = '';
+        $this->inlinePayment = '';
+        $this->inlineDeposit = '';
+        $this->resetValidation();
+    }
 }; ?>
 
 <section class="w-full">
     @php
         $foreignCurrency = $this->foreignCurrency();
         $amounts = $this->amounts;
+        $creditCardRegister = $this->account?->subtype === \App\Enums\AccountSubtype::CreditCard;
     @endphp
 
     <div class="mb-6 flex flex-wrap items-end justify-between gap-4">
@@ -389,12 +669,12 @@ new #[Title('Bank register')] class extends Component {
         <table class="w-full text-sm">
             <thead class="bg-muted">
                 <tr>
-                    <th class="px-3 py-2 w-24"><x-sort-header field="cleared" :current-field="$sortField" :current-dir="$sortDir" :label="__('Cleared')" /></th>
                     <th class="px-3 py-2 text-left"><x-sort-header field="date" :current-field="$sortField" :current-dir="$sortDir" :label="__('Date')" /></th>
                     <th class="px-3 py-2 text-left"><x-sort-header field="entry" :current-field="$sortField" :current-dir="$sortDir" :label="__('Entry #')" /></th>
-                    <th class="px-3 py-2 text-left"><x-sort-header field="memo" :current-field="$sortField" :current-dir="$sortDir" :label="__('Memo')" /></th>
-                    <th class="px-3 py-2 text-right"><x-sort-header field="payment" :current-field="$sortField" :current-dir="$sortDir" :label="__('Payment')" align="right" /></th>
-                    <th class="px-3 py-2 text-right"><x-sort-header field="deposit" :current-field="$sortField" :current-dir="$sortDir" :label="__('Deposit')" align="right" /></th>
+                    <th class="px-3 py-2 text-left"><x-sort-header field="memo" :current-field="$sortField" :current-dir="$sortDir" :label="__('Payee')" /></th>
+                    <th class="w-32 px-2 py-2 text-right whitespace-nowrap"><x-sort-header field="payment" :current-field="$sortField" :current-dir="$sortDir" :label="$creditCardRegister ? __('Charge') : __('Payment')" align="right" /></th>
+                    <th class="px-3 py-2 w-24"><x-sort-header field="cleared" :current-field="$sortField" :current-dir="$sortDir" :label="__('Cleared')" /></th>
+                    <th class="w-32 px-2 py-2 text-right whitespace-nowrap"><x-sort-header field="deposit" :current-field="$sortField" :current-dir="$sortDir" :label="$creditCardRegister ? __('Credit') : __('Deposit')" align="right" /></th>
                     <th class="px-3 py-2 text-right">{{ __('Balance') }}</th>
                 </tr>
             </thead>
@@ -402,6 +682,43 @@ new #[Title('Bank register')] class extends Component {
                 @forelse ($this->lines as $line)
                     @php $isVoid = isset($this->voidLineIds[$line->id]); @endphp
                     <tr data-test="register-row" class="@if ($line->cleared_at) bg-green-50 dark:bg-green-900/10 @elseif ($isVoid) text-muted-foreground @endif">
+                        <td class="px-3 py-2 whitespace-nowrap">{{ $line->journalEntry->entry_date->toDateString() }}</td>
+                        <td class="px-3 py-2 font-mono">
+                            @if ($this->hidesLine($line))
+                                {{ $line->journalEntry->entry_no }}
+                            @else
+                                <a href="{{ route('journal.show', ['company' => $company->slug, 'entry' => $line->journalEntry->id]) }}" wire:navigate class="underline">{{ $line->journalEntry->entry_no }}</a>
+                            @endif
+                        </td>
+                        <td class="px-3 py-2">
+                            @if ($this->hidesLine($line))
+                                <span class="text-muted-foreground">{{ $this->linePayee($line) }}</span>
+                            @else
+                                <div class="space-y-1">
+                                    <div class="font-medium">{{ $this->linePayee($line) ?? '—' }}</div>
+                                    <div class="flex flex-wrap gap-x-3 text-muted-foreground">
+                                        @if ($account = $this->lineAccounts($line))
+                                            <span>{{ $account }}</span>
+                                        @endif
+                                        @if ($memo = $this->lineMemo($line))
+                                            <span>{{ $memo }}</span>
+                                        @endif
+                                    </div>
+                                </div>
+                            @endif
+                        </td>
+                        @if ($foreignCurrency)
+                            <td class="w-32 px-2 py-2 text-right font-mono whitespace-nowrap">
+                                @if ($amounts->isOnSide($line, 'payments'))
+                                    @if ($amounts->isMissing($line))
+                                        <flux:icon name="exclamation-triangle" variant="micro" class="inline size-4 text-amber-600" title="{{ __('No :currency amount was recorded for this transaction, so it counts as 0.00 here. Its home value is :amount.', ['currency' => $foreignCurrency, 'amount' => number_format(abs((int) $line->debit_cents - (int) $line->credit_cents) / 100, 2).' '.$company->currency_code]) }}" data-test="missing-account-amount" />
+                                    @endif
+                                    {{ number_format($amounts->sideCents($line, 'payments') / 100, 2) }}
+                                @endif
+                            </td>
+                        @else
+                            <td class="w-32 px-2 py-2 text-right font-mono">{{ $line->credit_cents > 0 ? number_format($line->credit_cents / 100, 2) : '' }}</td>
+                        @endif
                         <td class="px-3 py-2 text-center">
                             @if ($line->cleared_at)
                                 <flux:icon name="check" variant="micro" class="size-4 text-green-600" title="{{ __('Cleared') }}" data-test="register-cleared-mark" />
@@ -411,35 +728,68 @@ new #[Title('Bank register')] class extends Component {
                                 <span class="inline-block size-4 rounded border border-border" title="{{ __('Not cleared') }}"></span>
                             @endif
                         </td>
-                        <td class="px-3 py-2 whitespace-nowrap">{{ $line->journalEntry->entry_date->toDateString() }}</td>
-                        <td class="px-3 py-2 font-mono">
-                            @if ($this->hidesLine($line))
-                                {{ $line->journalEntry->entry_no }}
-                            @else
-                                <a href="{{ route('journal.show', ['company' => $company->slug, 'entry' => $line->journalEntry->id]) }}" wire:navigate class="underline">{{ $line->journalEntry->entry_no }}</a>
-                            @endif
-                        </td>
-                        <td class="px-3 py-2 text-muted-foreground">{{ $this->lineMemo($line) }}</td>
                         @if ($foreignCurrency)
-                            @foreach (['payments', 'deposits'] as $side)
-                                <td class="px-3 py-2 text-right font-mono whitespace-nowrap">
-                                    @if ($amounts->isOnSide($line, $side))
-                                        @if ($amounts->isMissing($line))
-                                            <flux:icon name="exclamation-triangle" variant="micro" class="inline size-4 text-amber-600" title="{{ __('No :currency amount was recorded for this transaction, so it counts as 0.00 here. Its home value is :amount.', ['currency' => $foreignCurrency, 'amount' => number_format(abs((int) $line->debit_cents - (int) $line->credit_cents) / 100, 2).' '.$company->currency_code]) }}" data-test="missing-account-amount" />
-                                        @endif
-                                        {{ number_format($amounts->sideCents($line, $side) / 100, 2) }}
+                            <td class="w-32 px-2 py-2 text-right font-mono whitespace-nowrap">
+                                @if ($amounts->isOnSide($line, 'deposits'))
+                                    @if ($amounts->isMissing($line))
+                                        <flux:icon name="exclamation-triangle" variant="micro" class="inline size-4 text-amber-600" title="{{ __('No :currency amount was recorded for this transaction, so it counts as 0.00 here. Its home value is :amount.', ['currency' => $foreignCurrency, 'amount' => number_format(abs((int) $line->debit_cents - (int) $line->credit_cents) / 100, 2).' '.$company->currency_code]) }}" data-test="missing-account-amount" />
                                     @endif
-                                </td>
-                            @endforeach
+                                    {{ number_format($amounts->sideCents($line, 'deposits') / 100, 2) }}
+                                @endif
+                            </td>
                         @else
-                            <td class="px-3 py-2 text-right font-mono">{{ $line->credit_cents > 0 ? number_format($line->credit_cents / 100, 2) : '' }}</td>
-                            <td class="px-3 py-2 text-right font-mono">{{ $line->debit_cents > 0 ? number_format($line->debit_cents / 100, 2) : '' }}</td>
+                            <td class="w-32 px-2 py-2 text-right font-mono">{{ $line->debit_cents > 0 ? number_format($line->debit_cents / 100, 2) : '' }}</td>
                         @endif
                         <td class="px-3 py-2 text-right font-mono" data-test="register-balance">{{ number_format(($this->runningBalances[$line->id] ?? 0) / 100, 2) }}</td>
                     </tr>
                 @empty
                     <tr><td colspan="7" class="px-3 py-8 text-center text-muted-foreground">{{ __('No transactions on this account.') }}</td></tr>
                 @endforelse
+                @if (in_array($this->account?->subtype, [\App\Enums\AccountSubtype::Bank, \App\Enums\AccountSubtype::CreditCard], true) && ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit()))
+                    <tr data-test="register-inline-entry" class="bg-muted/30 align-top">
+                        <td class="px-2 py-2">
+                            <flux:input type="date" wire:model="inlineDate" aria-label="{{ __('Date') }}" data-test="inline-entry-date" />
+                        </td>
+                        <td class="px-3 py-2 text-muted-foreground">—</td>
+                        <td class="px-2 py-2">
+                            <div class="min-w-[480px] space-y-2">
+                                @if ($this->canCreateInlinePayment())
+                                    <flux:input wire:model="inlinePayee" :placeholder="__('Payee')" aria-label="{{ __('Payee') }}" class="w-full" data-test="inline-entry-payee" />
+                                @endif
+                                <div class="flex gap-2">
+                                    <flux:select wire:model="inlineAccountId" aria-label="{{ __('Account') }}" class="min-w-0 flex-1" data-test="inline-entry-account">
+                                        <flux:select.option value="">{{ __('Choose account') }}</flux:select.option>
+                                        @foreach ($this->inlineCategoryAccounts as $categoryAccount)
+                                            <flux:select.option :value="$categoryAccount->id">{{ $categoryAccount->code }} — {{ $categoryAccount->displayName() }}</flux:select.option>
+                                        @endforeach
+                                    </flux:select>
+                                    <flux:input wire:model="inlineMemo" :placeholder="__('Memo')" aria-label="{{ __('Memo') }}" class="min-w-0 flex-1" data-test="inline-entry-memo" />
+                                </div>
+                                @error('inlineAccountId') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                            </div>
+                        </td>
+                        <td class="w-32 px-2 py-2">
+                            @if ($this->canCreateInlinePayment())
+                                <flux:input wire:model="inlinePayment" inputmode="decimal" placeholder="0.00" :aria-label="$creditCardRegister ? __('Charge') : __('Payment')" data-test="inline-entry-payment" />
+                            @endif
+                        </td>
+                        <td class="px-3 py-2 text-center text-muted-foreground">—</td>
+                        <td class="w-32 px-2 py-2">
+                            @if ($this->canCreateInlineDeposit())
+                                <flux:input wire:model="inlineDeposit" inputmode="decimal" placeholder="0.00" :aria-label="$creditCardRegister ? __('Credit') : __('Deposit')" data-test="inline-entry-deposit" />
+                            @endif
+                        </td>
+                        <td class="px-2 py-2 text-right">
+                            <flux:button size="sm" wire:click="saveInlineEntry" wire:loading.attr="disabled" wire:target="saveInlineEntry" data-test="save-inline-entry">
+                                {{ __('Add') }}
+                            </flux:button>
+                            @error('inlineEntry') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror
+                            @error('inlineDate') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror
+                            @error('inlinePayment') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror
+                            @error('inlineDeposit') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror
+                        </td>
+                    </tr>
+                @endif
             </tbody>
         </table>
     </div>
