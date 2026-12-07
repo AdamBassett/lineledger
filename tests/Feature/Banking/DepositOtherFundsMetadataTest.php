@@ -33,6 +33,7 @@ it('shows a blank direct-funds line but does not save it until populated', funct
         ->assertSet('otherLines.0.account_id', null)
         ->assertSet('otherLines.0.contact_id', null)
         ->assertSet('otherLines.0.payment_method_id', null)
+        ->assertSet('otherLines.0.reference', '')
         ->assertSet('otherLines.0.amount', '')
         ->assertSeeHtml('data-test="other-line-customer"')
         ->assertSeeHtml('data-test="other-line-payment-method"')
@@ -57,6 +58,7 @@ it('offers customers as received-from choices and records the customer and payme
         'name' => 'Wire transfer',
         'is_active' => true,
     ]);
+    $reference = 'CHK-105';
 
     Livewire::test('pages::deposits.form', ['company' => $this->company])
         ->assertSeeText($customer->display_name)
@@ -65,6 +67,7 @@ it('offers customers as received-from choices and records the customer and payme
         ->set('otherLines.0.account_id', $this->income->id)
         ->set('otherLines.0.contact_id', $customer->id)
         ->set('otherLines.0.payment_method_id', $method->id)
+        ->set('otherLines.0.reference', $reference)
         ->set('otherLines.0.description', 'Equipment rebate')
         ->set('otherLines.0.amount', '125.00')
         ->call('save')
@@ -80,12 +83,25 @@ it('offers customers as received-from choices and records the customer and payme
     expect($deposit->status)->toBe(DepositStatus::Posted)
         ->and($line->contact_id)->toBe($customer->id)
         ->and($line->payment_method_id)->toBe($method->id)
+        ->and($line->reference)->toBe($reference)
         ->and($line->description)->toBe('Equipment rebate')
         ->and((int) $journalLine->contact_id)->toBe($customer->id);
 
     Livewire::test('pages::deposits.show', ['company' => $this->company, 'deposit' => $deposit])
         ->assertSeeText($customer->display_name)
+        ->assertSeeText($reference)
         ->assertSeeText($method->displayName());
+});
+
+it('allows a populated other deposit line without a reference', function () {
+    Livewire::test('pages::deposits.form', ['company' => $this->company])
+        ->set('bank_account_id', $this->bank->id)
+        ->set('otherLines.0.account_id', $this->income->id)
+        ->set('otherLines.0.amount', '125.00')
+        ->call('save')
+        ->assertHasNoErrors();
+
+    expect(Deposit::query()->with('lines')->sole()->lines->sole()->reference)->toBeNull();
 });
 
 it('rejects a vendor as the received-from contact', function () {

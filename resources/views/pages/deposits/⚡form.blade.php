@@ -90,7 +90,7 @@ new #[Title('Make deposit')] class extends Component
 
     private const SORT_FIELDS = ['included', 'date', 'receipt_no', 'contact', 'payment_method', 'reference', 'amount'];
 
-    /** @var array<int, array{account_id: ?int, contact_id: ?int, payment_method_id: ?int, description: string, amount: string, class_id: ?int, location_id: ?int}> */
+    /** @var array<int, array{account_id: ?int, contact_id: ?int, payment_method_id: ?int, reference: string, description: string, amount: string, class_id: ?int, location_id: ?int}> */
     public array $otherLines = [];
 
     protected function editLockRecord(): ?Model
@@ -158,7 +158,7 @@ new #[Title('Make deposit')] class extends Component
     /**
      * Map a deposit's non-receipt ("other") lines into the editable line shape.
      *
-     * @return array<int, array{account_id: ?int, contact_id: ?int, payment_method_id: ?int, description: string, amount: string, class_id: ?int, location_id: ?int}>
+     * @return array<int, array{account_id: ?int, contact_id: ?int, payment_method_id: ?int, reference: string, description: string, amount: string, class_id: ?int, location_id: ?int}>
      */
     protected function mapOtherLines(Deposit $deposit): array
     {
@@ -168,6 +168,7 @@ new #[Title('Make deposit')] class extends Component
                 'account_id' => $line->account_id,
                 'contact_id' => $line->contact_id,
                 'payment_method_id' => $line->payment_method_id,
+                'reference' => $line->reference ?? '',
                 'description' => $line->description ?? '',
                 'amount' => number_format($line->amount_cents / 100, 2, '.', ''),
                 'class_id' => $line->class_id,
@@ -176,7 +177,7 @@ new #[Title('Make deposit')] class extends Component
     }
 
     /**
-     * @return array{account_id: null, contact_id: null, payment_method_id: null, description: string, amount: string, class_id: null, location_id: null}
+     * @return array{account_id: null, contact_id: null, payment_method_id: null, reference: string, description: string, amount: string, class_id: null, location_id: null}
      */
     protected function blankOtherLine(): array
     {
@@ -184,6 +185,7 @@ new #[Title('Make deposit')] class extends Component
             'account_id' => null,
             'contact_id' => null,
             'payment_method_id' => null,
+            'reference' => '',
             'description' => '',
             'amount' => '',
             'class_id' => null,
@@ -505,6 +507,7 @@ new #[Title('Make deposit')] class extends Component
             'otherLines.*.account_id' => ['nullable', 'integer', Rule::exists('accounts', 'id')->where('company_id', $companyId)],
             'otherLines.*.contact_id' => ['nullable', 'integer', Rule::exists('contacts', 'id')->where('company_id', $companyId)->where('is_customer', true)],
             'otherLines.*.payment_method_id' => ['nullable', 'integer', Rule::exists('payment_methods', 'id')->where('company_id', $companyId)],
+            'otherLines.*.reference' => ['nullable', 'string', 'max:100'],
             'otherLines.*.amount' => ['nullable', 'string', new MoneyString],
             'otherLines.*.class_id' => ['nullable', 'integer', Rule::exists('classifications', 'id')->where('company_id', $companyId)],
             'otherLines.*.location_id' => ['nullable', 'integer', Rule::exists('locations', 'id')->where('company_id', $companyId)],
@@ -589,6 +592,7 @@ new #[Title('Make deposit')] class extends Component
                 'account_id' => (int) $line['account_id'],
                 'contact_id' => ($line['contact_id'] ?? null) ?: null,
                 'payment_method_id' => ($line['payment_method_id'] ?? null) ?: null,
+                'reference' => filled($line['reference'] ?? null) ? $line['reference'] : null,
                 'description' => ($line['description'] ?? '') ?: null,
                 'amount_cents' => Money::fromString((string) $line['amount'])->cents,
                 'class_id' => $line['class_id'] ?? null,
@@ -825,6 +829,7 @@ new #[Title('Make deposit')] class extends Component
             || filled($line['account_id'] ?? null)
             || filled($line['contact_id'] ?? null)
             || filled($line['payment_method_id'] ?? null)
+            || filled($line['reference'] ?? null)
             || filled($line['description'] ?? null)
             || filled($line['class_id'] ?? null)
             || filled($line['location_id'] ?? null);
@@ -946,6 +951,7 @@ new #[Title('Make deposit')] class extends Component
                                 <th class="relative px-3 py-2 text-left w-72" data-col="account" data-col-min="120" wire:ignore.self>{{ __('Account') }}<x-col-resize-handle /></th>
                                 <th class="px-3 py-2 text-left" data-col-flex>{{ __('Description') }}</th>
                                 <th class="px-3 py-2 text-left w-48">{{ __('Payment method') }}</th>
+                                <th class="px-3 py-2 text-left w-40">{{ __('Check/Reference no.') }}</th>
                                 @if ($this->tracksClasses)
                                     <th class="relative px-3 py-2 text-left w-40" data-col="class" data-col-min="80" wire:ignore.self><x-col-resize-handle edge="start" />{{ __('Class') }}</th>
                                 @endif
@@ -982,6 +988,10 @@ new #[Title('Make deposit')] class extends Component
                                             @endforeach
                                         </flux:select>
                                         @error("otherLines.{$i}.payment_method_id") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                    </td>
+                                    <td class="px-3 py-2">
+                                        <flux:input wire:model="otherLines.{{ $i }}.reference" aria-label="{{ __('Check/Reference no.') }}" data-test="other-line-reference" />
+                                        @error("otherLines.{$i}.reference") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
                                     </td>
                                     @if ($this->tracksClasses)
                                         <td class="px-3 py-2">

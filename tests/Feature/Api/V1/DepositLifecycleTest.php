@@ -80,13 +80,15 @@ it('saves and returns other-line contact and payment-method details', function (
             'account_id' => $this->income->id,
             'contact_id' => $customer->id,
             'payment_method_id' => $method->id,
+            'reference' => 'CHK-205',
             'amount_cents' => 12500,
         ]],
     ]), depositAuthHeader());
 
     $response->assertStatus(201)
         ->assertJsonPath('data.lines.0.contact_id', $customer->id)
-        ->assertJsonPath('data.lines.0.payment_method_id', $method->id);
+        ->assertJsonPath('data.lines.0.payment_method_id', $method->id)
+        ->assertJsonPath('data.lines.0.reference', 'CHK-205');
 
     app()->instance('current_company', $this->company);
     $vendor = Contact::create([

@@ -9,7 +9,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 #[Fillable([
     'deposit_id', 'customer_receipt_id', 'sales_receipt_id', 'account_id', 'contact_id', 'payment_method_id',
-    'description', 'amount_cents', 'line_order',
+    'reference', 'description', 'amount_cents', 'line_order',
     'class_id', 'location_id', 'fund_id',
 ])]
 class DepositLine extends Model

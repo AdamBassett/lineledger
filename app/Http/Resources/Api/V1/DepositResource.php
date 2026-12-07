@@ -32,6 +32,7 @@ class DepositResource extends JsonResource
                 'account_id' => $line->account_id,
                 'contact_id' => $line->contact_id,
                 'payment_method_id' => $line->payment_method_id,
+                'reference' => $line->reference,
                 'description' => $line->description,
                 'amount_cents' => (int) $line->amount_cents,
             ])->all(),

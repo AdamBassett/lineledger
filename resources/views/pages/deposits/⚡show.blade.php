@@ -161,6 +161,7 @@ new #[Title('Deposit')] class extends Component {
                     <th class="px-4 py-2 text-left">{{ __('Received from') }}</th>
                     <th class="px-4 py-2 text-left">{{ __('Description') }}</th>
                     <th class="px-4 py-2 text-left">{{ __('Payment method') }}</th>
+                    <th class="px-4 py-2 text-left">{{ __('Check/Reference no.') }}</th>
                     <th class="px-4 py-2 text-right">{{ __('Amount') }}</th>
                 </tr>
             </thead>
@@ -180,13 +181,14 @@ new #[Title('Deposit')] class extends Component {
                         <td class="px-4 py-2">{{ $line->contact?->display_name ?? $line->customerReceipt?->contact?->display_name ?? $line->salesReceipt?->contact?->display_name ?? '—' }}</td>
                         <td class="px-4 py-2 text-muted-foreground">{{ $line->description }}</td>
                         <td class="px-4 py-2">{{ $line->paymentMethod?->displayName() ?? $line->customerReceipt?->paymentMethod?->displayName() ?? $line->salesReceipt?->paymentMethod?->displayName() ?? '—' }}</td>
+                        <td class="px-4 py-2">{{ $line->reference ?? $line->customerReceipt?->reference ?? $line->salesReceipt?->reference ?? '—' }}</td>
                         <td class="px-4 py-2 text-right font-mono">{{ number_format($line->amount_cents / 100, 2) }}</td>
                     </tr>
                 @endforeach
             </tbody>
             <tfoot class="bg-muted">
                 <tr class="text-base">
-                    <td colspan="4" class="px-4 py-2 text-right font-semibold">{{ __('Deposit total') }}</td>
+                    <td colspan="5" class="px-4 py-2 text-right font-semibold">{{ __('Deposit total') }}</td>
                     <td class="px-4 py-2 text-right font-mono font-semibold">{{ number_format($deposit->amount_cents / 100, 2) }}</td>
                 </tr>
             </tfoot>

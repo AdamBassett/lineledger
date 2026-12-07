@@ -43,6 +43,7 @@ class StoreDepositRequest extends FormRequest
             'lines.*.account_id' => ['nullable', 'integer', $inCompany('accounts')],
             'lines.*.contact_id' => ['nullable', 'integer', Rule::exists('contacts', 'id')->where('company_id', $company->id)->where('is_customer', true)],
             'lines.*.payment_method_id' => ['nullable', 'integer', $inCompany('payment_methods')],
+            'lines.*.reference' => ['nullable', 'string', 'max:100'],
             'lines.*.description' => ['nullable', 'string', 'max:1000'],
             // Signed: a negative line nets a card refund or a merchant fee out of
             // the batch, and the deposit total may go negative (money out).
