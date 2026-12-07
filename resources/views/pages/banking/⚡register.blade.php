@@ -71,6 +71,13 @@ new #[Title('Bank register')] class extends Component
 
     public string $inlineDeposit = '';
 
+    /** @var list<array{account_id: int|string|null, amount: string, memo: string}> */
+    public array $inlineSplitLines = [];
+
+    public bool $inlineSplitExpanded = false;
+
+    public bool $inlineSplitTotalLocked = false;
+
     public bool $showCleared = true;
 
     /** The viewer's permissions, resolved once per request (not Livewire state). */
@@ -431,6 +438,152 @@ new #[Title('Bank register')] class extends Component
         };
     }
 
+    public function toggleInlineSplit(): void
+    {
+        abort_unless($this->canCreateInlinePayment() || $this->canCreateInlineDeposit(), 403);
+
+        if (! $this->inlineSplitExpanded && $this->inlineSplitLines === []) {
+            $amount = $this->inlinePayment !== '' ? $this->inlinePayment : $this->inlineDeposit;
+            $this->inlineSplitTotalLocked = $amount !== '';
+            $this->inlineSplitLines = [[
+                'account_id' => $this->inlineAccountId,
+                'amount' => $amount,
+                'memo' => $this->inlineMemo,
+            ]];
+        }
+
+        $this->inlineSplitExpanded = ! $this->inlineSplitExpanded;
+    }
+
+    public function addInlineSplitLine(): void
+    {
+        $target = $this->inlineSplitTotalLocked ? $this->inlineSplitTargetCents() : null;
+        $remainder = $target === null
+            ? ''
+            : Money::fromCents($target - $this->inlineSplitTotalCents())->toDecimalString();
+
+        $this->inlineSplitLines[] = ['account_id' => null, 'amount' => $remainder, 'memo' => ''];
+    }
+
+    public function removeInlineSplitLine(int $index): void
+    {
+        if (count($this->inlineSplitLines) <= 1 || ! array_key_exists($index, $this->inlineSplitLines)) {
+            return;
+        }
+
+        unset($this->inlineSplitLines[$index]);
+        $this->inlineSplitLines = array_values($this->inlineSplitLines);
+        $this->syncInlineSplitTotal();
+    }
+
+    public function revertInlineEntry(): void
+    {
+        $this->inlineDate = $this->company->currentDateTime()->toDateString();
+        $this->inlineAccountId = null;
+        $this->inlinePayee = '';
+        $this->inlineMemo = '';
+        $this->inlinePayment = '';
+        $this->inlineDeposit = '';
+        $this->inlineSplitLines = [];
+        $this->inlineSplitExpanded = false;
+        $this->inlineSplitTotalLocked = false;
+        $this->resetValidation();
+    }
+
+    public function useInlineSingleLine(): void
+    {
+        if (count($this->inlineSplitLines) !== 1 || ($this->inlinePayment === '' && $this->inlineDeposit === '')) {
+            return;
+        }
+
+        $line = $this->inlineSplitLines[0];
+        $accountId = filter_var($line['account_id'] ?? null, FILTER_VALIDATE_INT);
+        $this->inlineAccountId = $accountId === false ? null : $accountId;
+        $this->inlineMemo = trim((string) ($line['memo'] ?? ''));
+        $amount = Money::tryFromString((string) ($line['amount'] ?? ''));
+
+        if ($amount === null) {
+            return;
+        }
+
+        if ($this->inlinePayment !== '') {
+            $this->inlinePayment = $amount->toDecimalString();
+        } else {
+            $this->inlineDeposit = $amount->toDecimalString();
+        }
+
+        $this->inlineSplitLines = [];
+        $this->inlineSplitExpanded = false;
+        $this->resetValidation(['inlineSplitLines']);
+    }
+
+    public function inlineSplitTotalCents(): int
+    {
+        $total = 0;
+        foreach ($this->inlineSplitLines as $line) {
+            $amount = Money::tryFromString((string) ($line['amount'] ?? ''));
+            if ($amount !== null) {
+                $total += $amount->cents;
+            }
+        }
+
+        return $total;
+    }
+
+    public function inlineSplitTargetCents(): ?int
+    {
+        $amount = $this->inlinePayment !== '' ? $this->inlinePayment : $this->inlineDeposit;
+
+        return Money::tryFromString($amount)?->cents;
+    }
+
+    public function updatedInlinePayment(): void
+    {
+        if ($this->inlineSplitLines !== [] && filled($this->inlinePayment)) {
+            $this->inlineDeposit = '';
+        }
+
+        $this->inlineSplitTotalLocked = filled($this->inlinePayment);
+        $this->syncInlineSplitTotal();
+    }
+
+    public function updatedInlineDeposit(): void
+    {
+        if ($this->inlineSplitLines !== [] && filled($this->inlineDeposit)) {
+            $this->inlinePayment = '';
+        }
+
+        $this->inlineSplitTotalLocked = filled($this->inlineDeposit);
+        $this->syncInlineSplitTotal();
+    }
+
+    public function updatedInlineSplitLines(mixed $value, ?string $key = null): void
+    {
+        $this->syncInlineSplitTotal();
+    }
+
+    private function syncInlineSplitTotal(): void
+    {
+        if ($this->inlineSplitTotalLocked || $this->inlineSplitLines === []) {
+            return;
+        }
+
+        $hasAmount = collect($this->inlineSplitLines)
+            ->contains(fn (array $line): bool => Money::tryFromString((string) ($line['amount'] ?? '')) !== null);
+        if (! $hasAmount) {
+            return;
+        }
+
+        $formatted = Money::fromCents($this->inlineSplitTotalCents())->toDecimalString();
+        if ($this->inlinePayment !== '' || $this->canCreateInlinePayment()) {
+            $this->inlinePayment = $formatted;
+            $this->inlineDeposit = '';
+        } elseif ($this->inlineDeposit !== '' || $this->canCreateInlineDeposit()) {
+            $this->inlineDeposit = $formatted;
+            $this->inlinePayment = '';
+        }
+    }
+
     #[Requires([Activity::Cheques, Activity::Deposits, Activity::Expenses, Activity::Journal], PermissionAction::Create)]
     public function saveInlineEntry(
         ChequePoster $chequePoster,
@@ -453,19 +606,21 @@ new #[Title('Bank register')] class extends Component
 
         abort_unless($hasPayment ? $this->canCreateInlinePayment() : $this->canCreateInlineDeposit(), 403);
 
+        $hasSplitLines = $this->inlineSplitLines !== [];
+        $categoryAccountRule = Rule::exists('accounts', 'id')
+            ->where('company_id', $this->company->id)
+            ->where('is_active', true);
         $validated = $this->validate([
             'inlineDate' => ['required', 'date'],
-            'inlineAccountId' => [
-                'required',
-                'integer',
-                Rule::exists('accounts', 'id')
-                    ->where('company_id', $this->company->id)
-                    ->where('is_active', true),
-            ],
+            'inlineAccountId' => $hasSplitLines ? ['nullable', 'integer'] : ['required', 'integer', $categoryAccountRule],
             'inlinePayee' => ['nullable', 'string', 'max:255'],
             'inlineMemo' => ['nullable', 'string'],
             'inlinePayment' => ['nullable', 'string', new MoneyString],
             'inlineDeposit' => ['nullable', 'string', new MoneyString],
+            'inlineSplitLines' => $hasSplitLines ? ['required', 'array', 'min:1'] : ['nullable', 'array'],
+            'inlineSplitLines.*.account_id' => $hasSplitLines ? ['required', 'integer', $categoryAccountRule] : ['nullable'],
+            'inlineSplitLines.*.amount' => $hasSplitLines ? ['required', 'string', new MoneyString] : ['nullable'],
+            'inlineSplitLines.*.memo' => ['nullable', 'string'],
         ]);
 
         $registerAccount = $this->account;
@@ -475,21 +630,70 @@ new #[Title('Bank register')] class extends Component
             return;
         }
 
-        $categoryAccount = Account::query()
-            ->where('is_active', true)
-            ->whereKeyNot($registerAccount->id)
-            ->selectableForItemAccount()
-            ->find((int) $validated['inlineAccountId']);
-
-        if (! $categoryAccount) {
-            $this->addError('inlineAccountId', __('Choose an active account that can be used on a transaction line.'));
+        $amount = Money::fromString($hasPayment ? $validated['inlinePayment'] : $validated['inlineDeposit']);
+        if ($amount->cents <= 0) {
+            $this->addError($hasPayment ? 'inlinePayment' : 'inlineDeposit', __('Enter an amount greater than zero.'));
 
             return;
         }
 
-        $amount = Money::fromString($hasPayment ? $validated['inlinePayment'] : $validated['inlineDeposit']);
-        if ($amount->cents <= 0) {
-            $this->addError($hasPayment ? 'inlinePayment' : 'inlineDeposit', __('Enter an amount greater than zero.'));
+        $categoryIds = $hasSplitLines
+            ? collect($validated['inlineSplitLines'])->pluck('account_id')->map(fn ($id) => (int) $id)->unique()->all()
+            : [(int) $validated['inlineAccountId']];
+        $categoryAccounts = Account::query()
+            ->where('company_id', $this->company->id)
+            ->where('is_active', true)
+            ->whereKeyNot($registerAccount->id)
+            ->selectableForItemAccount()
+            ->whereIn('id', $categoryIds)
+            ->get()
+            ->keyBy('id');
+
+        if ($categoryAccounts->count() !== count($categoryIds)) {
+            $this->addError($hasSplitLines ? 'inlineSplitLines' : 'inlineAccountId', __('Choose active accounts that can be used on transaction lines.'));
+
+            return;
+        }
+
+        $sourceLines = [];
+        $splitTotalCents = 0;
+        if ($hasSplitLines) {
+            $fallbackMemo = trim((string) ($validated['inlineMemo'] ?? '')) ?: null;
+            foreach ($validated['inlineSplitLines'] as $index => $line) {
+                $lineAmount = Money::fromString((string) $line['amount']);
+                if ($lineAmount->cents <= 0) {
+                    $this->addError("inlineSplitLines.{$index}.amount", __('Enter an amount greater than zero.'));
+
+                    return;
+                }
+
+                $lineMemo = trim((string) ($line['memo'] ?? '')) ?: null;
+                $splitTotalCents += $lineAmount->cents;
+                $sourceLines[] = [
+                    'account_id' => (int) $line['account_id'],
+                    'amount_cents' => $lineAmount->cents,
+                    'description' => $lineMemo ?? $fallbackMemo,
+                    'memo' => $lineMemo ?? $fallbackMemo,
+                ];
+            }
+        } else {
+            $lineMemo = trim((string) ($validated['inlineMemo'] ?? '')) ?: null;
+            $sourceLines[] = [
+                'account_id' => (int) $validated['inlineAccountId'],
+                'amount_cents' => $amount->cents,
+                'description' => $lineMemo,
+                'memo' => $lineMemo,
+            ];
+            $splitTotalCents = $amount->cents;
+        }
+
+        if ($splitTotalCents !== $amount->cents) {
+            $differenceCents = abs($splitTotalCents - $amount->cents);
+            $message = $splitTotalCents < $amount->cents
+                ? __('Split amounts are short by :amount.', ['amount' => Money::fromCents($differenceCents)->toDecimalString()])
+                : __('Split amounts exceed the transaction amount by :amount.', ['amount' => Money::fromCents($differenceCents)->toDecimalString()]);
+
+            $this->addError('inlineEntry', $message);
 
             return;
         }
@@ -507,9 +711,8 @@ new #[Title('Bank register')] class extends Component
                 $isExpense,
                 $isDeposit,
                 $isCardCredit,
-                $amount,
+                $sourceLines,
                 $registerAccount,
-                $categoryAccount,
                 $validated,
                 $memo,
                 $payee,
@@ -525,11 +728,7 @@ new #[Title('Bank register')] class extends Component
                         'cheque_date' => $validated['inlineDate'],
                         'payee_name' => $payee,
                         'memo' => $memo,
-                        'lines' => [[
-                            'account_id' => $categoryAccount->id,
-                            'description' => $memo,
-                            'amount_cents' => $amount->cents,
-                        ]],
+                        'lines' => $sourceLines,
                     ]);
 
                     $chequePoster->post($cheque);
@@ -543,11 +742,7 @@ new #[Title('Bank register')] class extends Component
                         'expense_date' => $validated['inlineDate'],
                         'payee_name' => $payee,
                         'memo' => $memo,
-                        'lines' => [[
-                            'account_id' => $categoryAccount->id,
-                            'description' => $memo,
-                            'amount_cents' => $amount->cents,
-                        ]],
+                        'lines' => $sourceLines,
                     ]);
 
                     $expensePoster->post($expense);
@@ -560,11 +755,7 @@ new #[Title('Bank register')] class extends Component
                         'bank_account_id' => $registerAccount->id,
                         'deposit_date' => $validated['inlineDate'],
                         'memo' => $memo,
-                        'lines' => [[
-                            'account_id' => $categoryAccount->id,
-                            'description' => $memo,
-                            'amount_cents' => $amount->cents,
-                        ]],
+                        'lines' => $sourceLines,
                     ]);
 
                     $depositPoster->post($deposit);
@@ -575,9 +766,8 @@ new #[Title('Bank register')] class extends Component
                 if ($isCardCredit) {
                     $recordRegisterCredit->handle(
                         $registerAccount,
-                        $categoryAccount->id,
+                        $sourceLines,
                         $validated['inlineDate'],
-                        $amount->cents,
                         $memo,
                     );
                 }
@@ -597,13 +787,7 @@ new #[Title('Bank register')] class extends Component
             default => __('Credit-card credit recorded.'),
         });
 
-        $this->inlineDate = $this->company->currentDateTime()->toDateString();
-        $this->inlineAccountId = null;
-        $this->inlinePayee = '';
-        $this->inlineMemo = '';
-        $this->inlinePayment = '';
-        $this->inlineDeposit = '';
-        $this->resetValidation();
+        $this->revertInlineEntry();
     }
 }; ?>
 
@@ -748,7 +932,12 @@ new #[Title('Bank register')] class extends Component
                 @if (in_array($this->account?->subtype, [\App\Enums\AccountSubtype::Bank, \App\Enums\AccountSubtype::CreditCard], true) && ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit()))
                     <tr data-test="register-inline-entry" class="bg-muted/30 align-top">
                         <td class="px-2 py-2">
-                            <flux:input type="date" wire:model="inlineDate" aria-label="{{ __('Date') }}" data-test="inline-entry-date" />
+                            <div class="space-y-2">
+                                <flux:input type="date" wire:model="inlineDate" aria-label="{{ __('Date') }}" class="h-10 w-full" data-test="inline-entry-date" />
+                                <flux:button variant="primary" type="button" wire:click="toggleInlineSplit" class="h-10 w-full" data-test="inline-split-button">
+                                    {{ $inlineSplitExpanded ? __('Hide split') : __('Split') }}
+                                </flux:button>
+                            </div>
                         </td>
                         <td class="px-3 py-2 text-muted-foreground">—</td>
                         <td class="px-2 py-2">
@@ -756,33 +945,86 @@ new #[Title('Bank register')] class extends Component
                                 @if ($this->canCreateInlinePayment())
                                     <flux:input wire:model="inlinePayee" :placeholder="__('Payee')" aria-label="{{ __('Payee') }}" class="w-full" data-test="inline-entry-payee" />
                                 @endif
-                                <div class="flex gap-2">
-                                    <flux:select wire:model="inlineAccountId" aria-label="{{ __('Account') }}" class="min-w-0 flex-1" data-test="inline-entry-account">
-                                        <flux:select.option value="">{{ __('Choose account') }}</flux:select.option>
-                                        @foreach ($this->inlineCategoryAccounts as $categoryAccount)
-                                            <flux:select.option :value="$categoryAccount->id">{{ $categoryAccount->code }} — {{ $categoryAccount->displayName() }}</flux:select.option>
+                                @if ($inlineSplitLines !== [] && $inlineSplitExpanded)
+                                    <div class="min-w-[720px] space-y-2" data-test="inline-split-editor">
+                                        <div class="grid grid-cols-12 gap-2 text-xs font-medium text-muted-foreground">
+                                            <span class="col-span-4">{{ __('Account') }}</span>
+                                            <span class="col-span-3">{{ __('Amount') }}</span>
+                                            <span class="col-span-4">{{ __('Memo') }}</span>
+                                        </div>
+                                        @foreach ($inlineSplitLines as $index => $splitLine)
+                                            <div class="grid grid-cols-12 items-start gap-2" wire:key="inline-split-line-{{ $index }}" data-test="inline-split-line">
+                                                <div class="col-span-4">
+                                                    <flux:select wire:model="inlineSplitLines.{{ $index }}.account_id" aria-label="{{ __('Account') }}" data-test="inline-split-account">
+                                                        <flux:select.option value="">{{ __('Choose account') }}</flux:select.option>
+                                                        @foreach ($this->inlineCategoryAccounts as $categoryAccount)
+                                                            <flux:select.option :value="$categoryAccount->id">{{ $categoryAccount->code }} — {{ $categoryAccount->displayName() }}</flux:select.option>
+                                                        @endforeach
+                                                    </flux:select>
+                                                    @error("inlineSplitLines.{$index}.account_id") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                                </div>
+                                                <div class="col-span-3">
+                                                    <flux:input wire:model.live.debounce.300ms="inlineSplitLines.{{ $index }}.amount" inputmode="decimal" placeholder="0.00" aria-label="{{ __('Amount') }}" data-test="inline-split-amount" />
+                                                    @error("inlineSplitLines.{$index}.amount") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                                </div>
+                                                <div class="col-span-4">
+                                                    <flux:input wire:model="inlineSplitLines.{{ $index }}.memo" :placeholder="__('Memo')" aria-label="{{ __('Memo') }}" data-test="inline-split-memo" />
+                                                </div>
+                                                <div class="col-span-1 pt-1 text-right">
+                                                    <flux:button size="sm" variant="ghost" icon="trash" wire:click="removeInlineSplitLine({{ $index }})" :disabled="count($inlineSplitLines) === 1" :aria-label="__('Remove split line')" />
+                                                </div>
+                                            </div>
                                         @endforeach
-                                    </flux:select>
-                                    <flux:input wire:model="inlineMemo" :placeholder="__('Memo')" aria-label="{{ __('Memo') }}" class="min-w-0 flex-1" data-test="inline-entry-memo" />
-                                </div>
+                                        <div class="flex flex-wrap items-center gap-2 text-sm">
+                                            <div class="flex items-center gap-2">
+                                                <flux:button size="sm" variant="ghost" icon="plus" wire:click="addInlineSplitLine" data-test="inline-split-add">
+                                                    {{ __('Add split line') }}
+                                                </flux:button>
+                                                @if (count($inlineSplitLines) === 1)
+                                                    <flux:button size="sm" variant="ghost" wire:click="useInlineSingleLine" data-test="inline-split-use-single">
+                                                        {{ __('Use one account') }}
+                                                    </flux:button>
+                                                @endif
+                                            </div>
+                                        </div>
+                                    </div>
+                                @elseif ($inlineSplitLines !== [])
+                                    <flux:text data-test="inline-split-summary">{{ __('Split details saved') }}</flux:text>
+                                @else
+                                    <div class="flex gap-2">
+                                        <flux:select wire:model="inlineAccountId" aria-label="{{ __('Account') }}" class="min-w-0 flex-1" data-test="inline-entry-account">
+                                            <flux:select.option value="">{{ __('Choose account') }}</flux:select.option>
+                                            @foreach ($this->inlineCategoryAccounts as $categoryAccount)
+                                                <flux:select.option :value="$categoryAccount->id">{{ $categoryAccount->code }} — {{ $categoryAccount->displayName() }}</flux:select.option>
+                                            @endforeach
+                                        </flux:select>
+                                        <flux:input wire:model="inlineMemo" :placeholder="__('Memo')" aria-label="{{ __('Memo') }}" class="min-w-0 flex-1" data-test="inline-entry-memo" />
+                                    </div>
+                                @endif
                                 @error('inlineAccountId') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                @error('inlineSplitLines') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
                             </div>
                         </td>
                         <td class="w-32 px-2 py-2">
                             @if ($this->canCreateInlinePayment())
-                                <flux:input wire:model="inlinePayment" inputmode="decimal" placeholder="0.00" :aria-label="$creditCardRegister ? __('Charge') : __('Payment')" data-test="inline-entry-payment" />
+                                <flux:input wire:model.live.debounce.300ms="inlinePayment" inputmode="decimal" placeholder="0.00" :aria-label="$creditCardRegister ? __('Charge') : __('Payment')" data-test="inline-entry-payment" />
                             @endif
                         </td>
                         <td class="px-3 py-2 text-center text-muted-foreground">—</td>
                         <td class="w-32 px-2 py-2">
                             @if ($this->canCreateInlineDeposit())
-                                <flux:input wire:model="inlineDeposit" inputmode="decimal" placeholder="0.00" :aria-label="$creditCardRegister ? __('Credit') : __('Deposit')" data-test="inline-entry-deposit" />
+                                <flux:input wire:model.live.debounce.300ms="inlineDeposit" inputmode="decimal" placeholder="0.00" :aria-label="$creditCardRegister ? __('Credit') : __('Deposit')" data-test="inline-entry-deposit" />
                             @endif
                         </td>
                         <td class="px-2 py-2 text-right">
-                            <flux:button size="sm" wire:click="saveInlineEntry" wire:loading.attr="disabled" wire:target="saveInlineEntry" data-test="save-inline-entry">
-                                {{ __('Add') }}
-                            </flux:button>
+                            <div class="flex justify-end gap-2">
+                                <flux:button size="sm" variant="ghost" wire:click="revertInlineEntry" data-test="revert-inline-entry">
+                                    {{ __('Revert') }}
+                                </flux:button>
+                                <flux:button size="sm" wire:click="saveInlineEntry" wire:loading.attr="disabled" wire:target="saveInlineEntry" data-test="save-inline-entry">
+                                    {{ __('Record') }}
+                                </flux:button>
+                            </div>
                             @error('inlineEntry') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror
                             @error('inlineDate') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror
                             @error('inlinePayment') <flux:text class="mt-1 text-left text-red-600">{{ $message }}</flux:text> @enderror

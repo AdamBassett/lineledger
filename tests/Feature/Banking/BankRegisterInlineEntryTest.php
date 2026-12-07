@@ -42,7 +42,16 @@ it('keeps an empty inline entry row at the end of the register', function () {
     inlineRegisterFor($this)
         ->assertSeeHtml('data-test="register-inline-entry"')
         ->assertSeeHtml('data-test="inline-entry-payment"')
-        ->assertSeeHtml('data-test="inline-entry-deposit"');
+        ->assertSeeHtml('data-test="inline-entry-deposit"')
+        ->assertSeeHtml('data-test="save-inline-entry"')
+        ->assertSee('Record')
+        ->assertSeeHtml('data-test="revert-inline-entry"')
+        ->assertSeeHtml('data-test="inline-split-button"')
+        ->call('toggleInlineSplit')
+        ->assertSeeHtml('data-test="inline-split-editor"')
+        ->assertSeeHtml('data-test="inline-split-account"')
+        ->assertSeeHtml('data-test="inline-split-amount"')
+        ->assertSeeHtml('data-test="inline-split-memo"');
 });
 
 it('creates and posts a cheque when an amount is entered in Payment', function () {
@@ -137,6 +146,113 @@ it('records a card Credit as a posted journal entry that reduces the card balanc
         ->and((int) $cardLine->credit_cents)->toBe(0);
 });
 
+it('posts split lines for bank and credit-card register entries', function () {
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->set('inlinePayee', 'Office Supply Co.')
+        ->set('inlinePayment', '40.00')
+        ->call('toggleInlineSplit')
+        ->set('inlinePayment', '45.00')
+        ->set('inlineSplitLines.0.account_id', $this->expense->id)
+        ->set('inlineSplitLines.0.amount', '25.00')
+        ->set('inlineSplitLines.0.memo', 'Supplies')
+        ->call('addInlineSplitLine')
+        ->assertSet('inlineSplitLines.1.amount', '20.00')
+        ->set('inlineSplitLines.1.account_id', $this->income->id)
+        ->set('inlineSplitLines.1.memo', 'Adjustment')
+        ->assertSet('inlinePayment', '45.00')
+        ->call('toggleInlineSplit')
+        ->assertSeeHtml('data-test="inline-split-summary"')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $cheque = Cheque::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+    expect($cheque->lines()->orderBy('line_order')->pluck('amount_cents')->all())->toBe([2500, 2000])
+        ->and($cheque->lines()->orderBy('line_order')->pluck('description')->all())->toBe(['Supplies', 'Adjustment']);
+
+    inlineRegisterFor($this, $this->card->id)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlinePayee', 'Office Supply Co.')
+        ->set('inlinePayment', '40.00')
+        ->set('inlineSplitLines', [
+            ['account_id' => $this->expense->id, 'amount' => '25.00', 'memo' => 'Card supplies'],
+            ['account_id' => $this->income->id, 'amount' => '15.00', 'memo' => 'Card adjustment'],
+        ])
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $expense = Expense::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+    expect($expense->lines()->orderBy('line_order')->pluck('amount_cents')->all())->toBe([2500, 1500]);
+
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineDeposit', '40.00')
+        ->set('inlineSplitLines', [
+            ['account_id' => $this->income->id, 'amount' => '25.00', 'memo' => 'Sales'],
+            ['account_id' => $this->expense->id, 'amount' => '15.00', 'memo' => 'Refund'],
+        ])
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $deposit = Deposit::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+    expect($deposit->lines()->orderBy('line_order')->pluck('amount_cents')->all())->toBe([2500, 1500]);
+
+    inlineRegisterFor($this, $this->card->id)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineDeposit', '40.00')
+        ->set('inlineSplitLines', [
+            ['account_id' => $this->income->id, 'amount' => '25.00', 'memo' => 'Refund'],
+            ['account_id' => $this->expense->id, 'amount' => '15.00', 'memo' => 'Fee reversal'],
+        ])
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $creditEntry = JournalEntry::query()
+        ->where('company_id', $this->company->id)
+        ->where('memo', 'Credit card credit')
+        ->latest('id')
+        ->firstOrFail();
+    expect($creditEntry->lines()->count())->toBe(3)
+        ->and((int) $creditEntry->lines()->where('account_id', $this->card->id)->value('debit_cents'))->toBe(4000);
+});
+
+it('shows a negative remainder when split amounts exceed the register amount', function () {
+    inlineRegisterFor($this)
+        ->set('inlinePayment', '40.00')
+        ->call('toggleInlineSplit')
+        ->set('inlineSplitLines.0.amount', '50.00')
+        ->call('addInlineSplitLine')
+        ->assertSet('inlinePayment', '40.00')
+        ->assertSet('inlineSplitLines.0.amount', '50.00')
+        ->assertSet('inlineSplitLines.1.amount', '-10.00')
+        ->assertDontSee('Allocated');
+});
+
+it('updates the main amount from split lines when the main amount was left blank', function () {
+    inlineRegisterFor($this)
+        ->call('toggleInlineSplit')
+        ->set('inlineSplitLines.0.amount', '25.00')
+        ->assertSet('inlinePayment', '25.00')
+        ->call('addInlineSplitLine')
+        ->set('inlineSplitLines.1.amount', '20.00')
+        ->assertSet('inlinePayment', '45.00')
+        ->call('removeInlineSplitLine', 1)
+        ->assertSet('inlinePayment', '25.00');
+});
+
+it('removes a split line without changing the register amount', function () {
+    inlineRegisterFor($this)
+        ->set('inlinePayment', '40.00')
+        ->call('toggleInlineSplit')
+        ->call('addInlineSplitLine')
+        ->call('removeInlineSplitLine', 1)
+        ->assertSet('inlinePayment', '40.00')
+        ->assertSet('inlineSplitLines', [
+            ['account_id' => null, 'amount' => '40.00', 'memo' => ''],
+        ]);
+});
+
 it('requires exactly one of Payment or Deposit', function () {
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
@@ -148,4 +264,57 @@ it('requires exactly one of Payment or Deposit', function () {
 
     expect(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse()
         ->and(Deposit::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+});
+
+it('blocks recording split amounts that are short and reports the difference', function () {
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->set('inlinePayee', 'Office Supply Co.')
+        ->set('inlinePayment', '40.00')
+        ->call('toggleInlineSplit')
+        ->set('inlineSplitLines.0.account_id', $this->expense->id)
+        ->set('inlineSplitLines.0.amount', '35.00')
+        ->call('saveInlineEntry')
+        ->assertHasErrors(['inlineEntry'])
+        ->assertSee('Split amounts are short by 5.00');
+
+    expect(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+});
+
+it('blocks recording split amounts that exceed the main amount and reports the difference', function () {
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->set('inlinePayee', 'Office Supply Co.')
+        ->set('inlinePayment', '40.00')
+        ->call('toggleInlineSplit')
+        ->set('inlineSplitLines.0.account_id', $this->expense->id)
+        ->set('inlineSplitLines.0.amount', '45.00')
+        ->call('saveInlineEntry')
+        ->assertHasErrors(['inlineEntry'])
+        ->assertSee('Split amounts exceed the transaction amount by 5.00');
+
+    expect(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+});
+
+it('reverts the inline entry to its initial defaults', function () {
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->set('inlinePayee', 'Office Supply Co.')
+        ->set('inlineMemo', 'Supplies')
+        ->set('inlinePayment', '40.00')
+        ->call('toggleInlineSplit')
+        ->call('revertInlineEntry')
+        ->assertSet('inlineDate', $this->company->currentDateTime()->toDateString())
+        ->assertSet('inlineAccountId', null)
+        ->assertSet('inlinePayee', '')
+        ->assertSet('inlineMemo', '')
+        ->assertSet('inlinePayment', '')
+        ->assertSet('inlineDeposit', '')
+        ->assertSet('inlineSplitLines', [])
+        ->assertSet('inlineSplitExpanded', false)
+        ->assertSet('inlineSplitTotalLocked', false)
+        ->assertHasNoErrors();
 });

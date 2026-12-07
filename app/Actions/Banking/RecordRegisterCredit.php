@@ -27,9 +27,12 @@ final class RecordRegisterCredit
         private readonly StatementLineCurrencyGuard $currencyGuard,
     ) {}
 
-    public function handle(Account $cardAccount, int $categoryAccountId, string $date, int $amountCents, ?string $memo): JournalEntry
+    /**
+     * @param  list<array{account_id: int, amount_cents: int, memo?: ?string}>  $categoryLines
+     */
+    public function handle(Account $cardAccount, array $categoryLines, string $date, ?string $memo): JournalEntry
     {
-        return DB::transaction(function () use ($cardAccount, $categoryAccountId, $date, $amountCents, $memo): JournalEntry {
+        return DB::transaction(function () use ($cardAccount, $categoryLines, $date, $memo): JournalEntry {
             $company = app('current_company');
             if (! $company instanceof Company || (int) $cardAccount->company_id !== (int) $company->id) {
                 throw new PostingValidationException(__('Choose a credit-card account in this organization.'));
@@ -45,21 +48,36 @@ final class RecordRegisterCredit
                 throw new PostingValidationException(__('Choose an active credit-card account.'));
             }
 
-            $category = Account::query()
+            $categoryAccountIds = [];
+            foreach ($categoryLines as $line) {
+                if (! is_array($line)) {
+                    throw new PostingValidationException(__('Choose active category accounts other than the credit card.'));
+                }
+
+                $accountId = filter_var($line['account_id'] ?? null, FILTER_VALIDATE_INT);
+                $amountCents = filter_var($line['amount_cents'] ?? null, FILTER_VALIDATE_INT);
+                if ($accountId === false || $accountId <= 0 || $amountCents === false || $amountCents <= 0) {
+                    throw new PostingValidationException(__('Every split needs a valid account and an amount greater than zero.'));
+                }
+
+                $categoryAccountIds[] = $accountId;
+            }
+            $categoryAccountIds = array_values(array_unique($categoryAccountIds));
+
+            $categories = Account::query()
                 ->where('company_id', $company->id)
                 ->where('is_active', true)
                 ->selectableForItemAccount()
-                ->find($categoryAccountId);
+                ->whereKeyNot($cardAccount->id)
+                ->whereIn('id', $categoryAccountIds)
+                ->get()
+                ->keyBy('id');
 
-            if ($category === null || $category->id === $cardAccount->id) {
-                throw new PostingValidationException(__('Choose an active category account other than the credit card.'));
+            if ($categoryLines === [] || $categories->count() !== count($categoryAccountIds)) {
+                throw new PostingValidationException(__('Choose active category accounts other than the credit card.'));
             }
 
-            if ($amountCents <= 0) {
-                throw new PostingValidationException(__('Enter an amount greater than zero.'));
-            }
-
-            $this->currencyGuard->assertCategoriesFit($cardAccount, [$categoryAccountId]);
+            $this->currencyGuard->assertCategoriesFit($cardAccount, $categoryAccountIds);
 
             $entryDate = CarbonImmutable::parse($date);
             $foreignCurrency = ! $company->isHomeCurrency($cardAccount->currency_code);
@@ -67,34 +85,54 @@ final class RecordRegisterCredit
             $rate = $foreignCurrency
                 ? $this->exchangeRates->rateFor($company, (string) $currency, $entryDate)
                 : '1';
-            $homeCents = Currency::toHomeCents($amountCents, $rate);
             $detail = trim((string) $memo);
-            $lineMemo = $detail === '' ? __('Credit card credit') : __('Credit card credit: :memo', ['memo' => $detail]);
+            $entryMemo = $detail === '' ? __('Credit card credit') : __('Credit card credit: :memo', ['memo' => $detail]);
+            $homeCents = 0;
+            $foreignCents = 0;
+            $lines = [];
+
+            foreach ($categoryLines as $line) {
+                $amountCents = (int) $line['amount_cents'];
+                $lineHomeCents = Currency::toHomeCents($amountCents, $rate);
+                $lineDetail = trim((string) ($line['memo'] ?? $memo));
+                $lineMemo = $lineDetail === '' ? __('Credit card credit') : __('Credit card credit: :memo', ['memo' => $lineDetail]);
+
+                $homeCents += $lineHomeCents;
+                $foreignCents += $amountCents;
+                $lines[] = [
+                    'account_id' => (int) $line['account_id'],
+                    'amount_cents' => $amountCents,
+                    'home_cents' => $lineHomeCents,
+                    'memo' => $lineMemo,
+                ];
+            }
 
             $entry = JournalEntry::query()->create([
                 'company_id' => $company->id,
                 'entry_no' => $this->entryNumbers->next($company),
                 'entry_date' => $entryDate->toDateString(),
-                'memo' => $lineMemo,
+                'memo' => $entryMemo,
             ]);
 
             $entry->lines()->create([
                 'account_id' => $cardAccount->id,
                 'debit_cents' => $homeCents,
                 'credit_cents' => 0,
-                'memo' => $lineMemo,
+                'memo' => $entryMemo,
                 'line_order' => 0,
-                ...Currency::lineMemo($currency, $rate, $amountCents, 0),
+                ...Currency::lineMemo($currency, $rate, $foreignCents, 0),
             ]);
 
-            $entry->lines()->create([
-                'account_id' => $category->id,
-                'debit_cents' => 0,
-                'credit_cents' => $homeCents,
-                'memo' => $lineMemo,
-                'line_order' => 1,
-                ...Currency::lineMemo($currency, $rate, 0, $amountCents),
-            ]);
+            foreach ($lines as $index => $line) {
+                $entry->lines()->create([
+                    'account_id' => $line['account_id'],
+                    'debit_cents' => 0,
+                    'credit_cents' => $line['home_cents'],
+                    'memo' => $line['memo'],
+                    'line_order' => $index + 1,
+                    ...Currency::lineMemo($currency, $rate, 0, $line['amount_cents']),
+                ]);
+            }
 
             return $this->poster->post($entry);
         });
