@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    accountCombo,
     accountLabel,
     highlightSegments,
     normalizeSearch,
@@ -55,6 +56,88 @@ test('an empty or blank query returns every account in chart order', () => {
     assert.deepEqual(rankAccounts(chart, '   '), chart);
     assert.deepEqual(rankAccounts(chart, null), chart);
     assert.notEqual(rankAccounts(chart, ''), chart, 'returns a copy, not the payload itself');
+});
+
+test('type-to-search combos hide accounts until typed and place the create action first', () => {
+    const combo = accountCombo();
+
+    Object.defineProperty(combo, 'catalog', {
+        get: () => ({ options: chart }),
+    });
+    Object.defineProperty(combo, 'selectedId', {
+        get: () => '',
+    });
+    combo.$root = {
+        dataset: {
+            typeToSearch: 'true',
+            createAction: 'openInlineAccountCreate',
+            createArgument: '',
+            createLabel: 'Add account',
+        },
+    };
+    combo.readConfig();
+    combo.typed = false;
+    combo.query = '';
+
+    assert.deepEqual(combo.items, []);
+
+    combo.typed = true;
+    combo.query = 'office';
+    combo.open = true;
+
+    assert.equal(combo.items[0].create, true);
+    assert.equal(combo.items[0].name, 'Add account');
+    assert.deepEqual(combo.items.slice(1).map((option) => option.code), ['5400']);
+    assert.equal(combo.rendered[0].create, true);
+});
+
+test('the disclosure opens the unfiltered account list while typing keeps fuzzy filtering', () => {
+    const combo = accountCombo();
+
+    Object.defineProperty(combo, 'catalog', {
+        get: () => ({ options: chart }),
+    });
+    Object.defineProperty(combo, 'selectedId', {
+        get: () => '',
+    });
+    combo.$root = {
+        dataset: {
+            typeToSearch: 'true',
+            disclosure: 'true',
+            createAction: 'openInlineAccountCreate',
+            createArgument: '',
+            createLabel: 'Add account',
+        },
+    };
+    const input = {
+        disabled: false,
+        readOnly: false,
+        matches: () => false,
+        focus() {},
+        select() {},
+    };
+    combo.$refs = { input };
+    combo.$nextTick = (callback) => callback();
+    combo.openList = () => { combo.open = true; };
+    combo.readConfig();
+
+    combo.showAllOptions();
+
+    assert.equal(combo.showAll, true);
+    assert.equal(combo.items[0].create, true);
+    assert.deepEqual(combo.items.slice(2).map((option) => option.id), chart.map((option) => option.id));
+
+    combo.showAllOptions();
+
+    assert.equal(combo.open, false);
+    assert.equal(combo.showAll, false);
+    assert.deepEqual(combo.items, []);
+
+    combo.showAllOptions();
+    combo.onInput({ target: { value: 'office' } });
+
+    assert.equal(combo.showAll, false);
+    assert.deepEqual(combo.items.slice(1).map((option) => option.code), ['5400']);
 });
 
 // --- GL number ------------------------------------------------------------------------

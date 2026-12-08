@@ -6,6 +6,7 @@ use App\Enums\AccountSubtype;
 use App\Exceptions\Posting\PostingValidationException;
 use App\Models\Account;
 use App\Models\Company;
+use App\Models\Contact;
 use App\Models\JournalEntry;
 use App\Services\Banking\StatementLineCurrencyGuard;
 use App\Services\Currency\ExchangeRateService;
@@ -30,9 +31,9 @@ final class RecordRegisterCredit
     /**
      * @param  list<array{account_id: int, amount_cents: int, memo?: ?string}>  $categoryLines
      */
-    public function handle(Account $cardAccount, array $categoryLines, string $date, ?string $memo): JournalEntry
+    public function handle(Account $cardAccount, array $categoryLines, string $date, ?string $memo, ?int $payeeContactId = null): JournalEntry
     {
-        return DB::transaction(function () use ($cardAccount, $categoryLines, $date, $memo): JournalEntry {
+        return DB::transaction(function () use ($cardAccount, $categoryLines, $date, $memo, $payeeContactId): JournalEntry {
             $company = app('current_company');
             if (! $company instanceof Company || (int) $cardAccount->company_id !== (int) $company->id) {
                 throw new PostingValidationException(__('Choose a credit-card account in this organization.'));
@@ -46,6 +47,22 @@ final class RecordRegisterCredit
 
             if ($cardAccount === null) {
                 throw new PostingValidationException(__('Choose an active credit-card account.'));
+            }
+
+            $payee = $payeeContactId !== null
+                ? Contact::query()
+                    ->where('company_id', $company->id)
+                    ->where('is_active', true)
+                    ->where(fn ($query) => $query
+                        ->where('is_vendor', true)
+                        ->orWhere('is_employee', true)
+                        ->orWhere('is_customer', true)
+                        ->orWhere('is_other_name', true))
+                    ->find($payeeContactId)
+                : null;
+
+            if ($payeeContactId !== null && $payee === null) {
+                throw new PostingValidationException(__('Choose an active payee from this organization.'));
             }
 
             $categoryAccountIds = [];
@@ -118,6 +135,7 @@ final class RecordRegisterCredit
                 'account_id' => $cardAccount->id,
                 'debit_cents' => $homeCents,
                 'credit_cents' => 0,
+                'contact_id' => $payee?->id,
                 'memo' => $entryMemo,
                 'line_order' => 0,
                 ...Currency::lineMemo($currency, $rate, $foreignCents, 0),

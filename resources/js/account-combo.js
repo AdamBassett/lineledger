@@ -276,12 +276,18 @@ export function accountCombo() {
         optionsKey: '',
         live: true,
         placeholder: '',
+        typeToSearch: false,
+        disclosure: false,
+        createAction: '',
+        createArgument: null,
+        createLabel: '',
         uid: '',
 
         open: false,
         editing: false,
         // The user typed: the list filters by the query.
         typed: false,
+        showAll: false,
         // Typed or arrowed: Tab commits the highlighted option.
         dirty: false,
         query: '',
@@ -295,7 +301,17 @@ export function accountCombo() {
             this.observer = new MutationObserver(() => this.readConfig());
             this.observer.observe(this.$root, {
                 attributes: true,
-                attributeFilter: ['data-model', 'data-options', 'data-live', 'data-placeholder'],
+                attributeFilter: [
+                    'data-model',
+                    'data-options',
+                    'data-live',
+                    'data-placeholder',
+                    'data-type-to-search',
+                    'data-disclosure',
+                    'data-create-action',
+                    'data-create-argument',
+                    'data-create-label',
+                ],
             });
 
             // The list is position:fixed (computed from the input) so it escapes
@@ -322,6 +338,13 @@ export function accountCombo() {
             this.optionsKey = data.options ?? '';
             this.live = data.live !== 'false';
             this.placeholder = data.placeholder ?? '';
+            this.typeToSearch = data.typeToSearch === 'true';
+            this.disclosure = data.disclosure === 'true';
+            this.createAction = data.createAction ?? '';
+            this.createArgument = data.createArgument === '' || data.createArgument === undefined
+                ? null
+                : Number(data.createArgument);
+            this.createLabel = data.createLabel ?? '';
         },
 
         // --- state derived from Livewire + the options payload -------------------
@@ -360,12 +383,26 @@ export function accountCombo() {
         /** Options in list order; the unfiltered list leads with the "—" clear choice. */
         get items() {
             const options = this.catalog.options;
+            let items;
 
-            if (this.filtering) {
-                return rankAccounts(options, this.query);
+            if (this.typeToSearch && !this.showAll && (!this.typed || this.query.trim() === '')) {
+                items = [];
+            } else if (this.filtering) {
+                items = rankAccounts(options, this.query);
+            } else {
+                items = [{ id: '', code: '', name: this.placeholder || '—', clear: true }, ...options];
             }
 
-            return [{ id: '', code: '', name: this.placeholder || '—', clear: true }, ...options];
+            if (this.createAction && (this.typed || this.showAll)) {
+                items.unshift({
+                    id: '__create_account__',
+                    code: '',
+                    name: this.createLabel,
+                    create: true,
+                });
+            }
+
+            return items;
         },
 
         /** What the open list renders (nothing while closed, so idle rows stay light). */
@@ -378,8 +415,9 @@ export function accountCombo() {
             const selectedId = this.selectedId;
 
             return this.items.map((item) => ({
-                key: item.clear ? CLEAR_KEY : 'a' + item.id,
+                key: item.create ? 'create-account' : item.clear ? CLEAR_KEY : 'a' + item.id,
                 item,
+                create: Boolean(item.create),
                 clear: Boolean(item.clear),
                 selected: String(item.id ?? '') === selectedId,
                 code: String(item.code ?? ''),
@@ -415,7 +453,9 @@ export function accountCombo() {
                 return this.open && this.items.length ? this.optionId(this.active) : null;
             },
             ['@focus']() {
-                this.startEdit();
+                if (!this.showAll) {
+                    this.startEdit();
+                }
             },
             ['@pointerdown']() {
                 this.justFocused = document.activeElement !== this.$refs.input;
@@ -461,10 +501,13 @@ export function accountCombo() {
 
             this.editing = true;
             this.typed = false;
+            this.showAll = false;
             this.dirty = false;
             this.query = this.currentLabel;
             this.active = this.indexOfSelected();
-            this.openList();
+            if (!this.typeToSearch) {
+                this.openList();
+            }
             this.$nextTick(() => this.$refs.input?.select());
         },
 
@@ -473,6 +516,38 @@ export function accountCombo() {
             this.$nextTick(() => {
                 this.position();
                 this.scrollActiveIntoView();
+                if (typeof window !== 'undefined') {
+                    window.requestAnimationFrame?.(() => {
+                        if (this.open) {
+                            this.position();
+                            this.scrollActiveIntoView();
+                        }
+                    });
+                }
+            });
+        },
+
+        showAllOptions() {
+            if (!this.disclosure || this.isDisabled()) {
+                return;
+            }
+
+            if (this.open && this.showAll) {
+                this.close();
+
+                return;
+            }
+
+            this.editing = false;
+            this.typed = false;
+            this.showAll = true;
+            this.dirty = false;
+            this.active = this.indexOfSelected();
+            this.openList();
+            this.$nextTick(() => {
+                this.$refs.input?.focus();
+                this.$refs.input?.select();
+                this.position();
             });
         },
 
@@ -480,6 +555,7 @@ export function accountCombo() {
             this.open = false;
             this.editing = false;
             this.typed = false;
+            this.showAll = false;
             this.dirty = false;
             this.query = '';
         },
@@ -498,9 +574,10 @@ export function accountCombo() {
 
             this.editing = true;
             this.typed = true;
+            this.showAll = false;
             this.dirty = true;
             this.query = event.target.value;
-            this.active = 0;
+            this.active = this.createAction && this.items.length > 1 ? 1 : 0;
 
             if (this.open) {
                 this.$nextTick(() => this.scrollActiveIntoView());
@@ -574,6 +651,16 @@ export function accountCombo() {
         },
 
         pick(item, { refocus = true } = {}) {
+            if (item?.create) {
+                const query = this.query.trim();
+                const action = this.createAction;
+                const argument = this.createArgument;
+                this.close();
+                this.$wire.$call(action, argument, query);
+
+                return;
+            }
+
             const value = item && !item.clear && item.id !== undefined && item.id !== null ? String(item.id) : '';
             const changed = value !== this.selectedId;
 

@@ -5,12 +5,15 @@ use App\Enums\ChequeStatus;
 use App\Enums\CompanyRole;
 use App\Enums\DepositStatus;
 use App\Enums\ExpenseStatus;
+use App\Enums\TransferStatus;
 use App\Models\Account;
 use App\Models\Cheque;
 use App\Models\Company;
+use App\Models\Contact;
 use App\Models\Deposit;
 use App\Models\Expense;
 use App\Models\JournalEntry;
+use App\Models\Transfer;
 use App\Models\User;
 use Livewire\Livewire;
 
@@ -38,9 +41,20 @@ function inlineRegisterFor($test, ?int $accountId = null)
         ->set('account_id', $accountId ?? $test->bank->id);
 }
 
+function inlineRegisterPayee(string $name = 'Office Supply Co.', string $role = 'is_vendor'): Contact
+{
+    return Contact::create([
+        'display_name' => $name,
+        $role => true,
+    ]);
+}
+
 it('keeps an empty inline entry row at the end of the register', function () {
     inlineRegisterFor($this)
         ->assertSeeHtml('data-test="register-inline-entry"')
+        ->assertSeeHtml('data-test="inline-payee-combo"')
+        ->assertSeeHtml('data-test="inline-payee-disclosure"')
+        ->assertDontSeeHtml('data-test="inline-payee-option"')
         ->assertSeeHtml('data-test="inline-entry-payment"')
         ->assertSeeHtml('data-test="inline-entry-deposit"')
         ->assertSeeHtml('data-test="save-inline-entry"')
@@ -50,15 +64,207 @@ it('keeps an empty inline entry row at the end of the register', function () {
         ->call('toggleInlineSplit')
         ->assertSeeHtml('data-test="inline-split-editor"')
         ->assertSeeHtml('data-test="inline-split-account"')
+        ->assertSeeHtml('data-test="account-combo-disclosure"')
         ->assertSeeHtml('data-test="inline-split-amount"')
         ->assertSeeHtml('data-test="inline-split-memo"');
 });
 
-it('creates and posts a cheque when an amount is entered in Payment', function () {
+it('resets inline picker state when switching register accounts', function () {
+    inlineRegisterFor($this)
+        ->call('showAllInlinePayees')
+        ->set('account_id', $this->card->id)
+        ->assertSet('inlinePayeeShowAll', false)
+        ->assertDispatched('close-inline-account-combos')
+        ->assertDispatched('close-inline-payee-options');
+});
+
+it('creates and links a chart account from the inline account picker', function () {
+    $payee = inlineRegisterPayee();
+
+    $register = inlineRegisterFor($this)
+        ->assertSeeHtml('data-type-to-search="true"')
+        ->assertSeeHtml('data-create-action="openInlineAccountCreate"')
+        ->call('openInlineAccountCreate', null, 'Office Supplies')
+        ->set('inlineNewAccountCode', '6300')
+        ->set('inlineNewAccountName', 'Office Supplies')
+        ->set('inlineNewAccountSubtype', AccountSubtype::Expense->value)
+        ->call('saveInlineAccount')
+        ->assertHasNoErrors();
+
+    $account = Account::query()->where('code', '6300')->firstOrFail();
+
+    $register
+        ->assertSet('inlineAccountId', $account->id)
+        ->set('inlineDate', '2026-01-15')
+        ->call('selectInlinePayee', $payee->id)
+        ->set('inlinePayment', '32.00')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $cheque = Cheque::query()->where('company_id', $this->company->id)->latest('id')->firstOrFail();
+
+    expect($account->type)->toBe(AccountSubtype::Expense->type())
+        ->and($cheque->lines()->first()->account_id)->toBe($account->id);
+});
+
+it('assigns a newly created account to the split row that opened its picker', function () {
+    $register = inlineRegisterFor($this)
+        ->call('toggleInlineSplit')
+        ->assertSeeHtml('data-create-argument="0"')
+        ->call('openInlineAccountCreate', 0, 'Repairs')
+        ->set('inlineNewAccountCode', '6310')
+        ->set('inlineNewAccountName', 'Repairs')
+        ->set('inlineNewAccountSubtype', AccountSubtype::Expense->value)
+        ->call('saveInlineAccount')
+        ->assertHasNoErrors();
+
+    $account = Account::query()->where('code', '6310')->firstOrFail();
+
+    $register->assertSet('inlineSplitLines.0.account_id', $account->id);
+});
+
+it('shows existing account codes and names grouped by category when creating an inline account', function () {
+    inlineRegisterFor($this)
+        ->call('openInlineAccountCreate')
+        ->assertSeeHtml('data-test="inline-account-chart-sidebar"')
+        ->assertSeeHtml('data-test="inline-account-chart-group-expense"')
+        ->assertSeeHtml('data-test="inline-account-chart-row"')
+        ->assertSee('Expense')
+        ->assertSee($this->expense->code)
+        ->assertSee($this->expense->displayName());
+});
+
+it('filters the inline account code guide to the selected account type', function () {
+    inlineRegisterFor($this)
+        ->call('openInlineAccountCreate')
+        ->set('inlineNewAccountSubtype', AccountSubtype::Expense->value)
+        ->assertSeeHtml('data-test="inline-account-chart-group-expense"')
+        ->assertDontSeeHtml('data-test="inline-account-chart-group-asset"')
+        ->assertDontSeeHtml('data-test="inline-account-chart-group-income"');
+});
+
+it('searches and selects active customer and vendor payees', function () {
+    $vendor = inlineRegisterPayee('Office Supply Co.');
+    inlineRegisterPayee('Local Customer', 'is_customer');
+
+    inlineRegisterFor($this)
+        ->set('inlinePayeeQuery', 'supply')
+        ->assertSee('Office Supply Co.')
+        ->assertDontSee('Local Customer')
+        ->call('selectInlinePayee', $vendor->id)
+        ->assertSet('inlinePayeeContactId', $vendor->id)
+        ->assertSet('inlinePayeeQuery', 'Office Supply Co.')
+        ->assertSet('inlinePayee', 'Office Supply Co.');
+});
+
+it('shows all payees from the disclosure and resumes filtering when text is entered', function () {
+    $vendor = inlineRegisterPayee('Office Supply Co.');
+    inlineRegisterPayee('Local Customer', 'is_customer');
+
+    inlineRegisterFor($this)
+        ->call('showAllInlinePayees')
+        ->assertSet('inlinePayeeShowAll', true)
+        ->assertSee('Office Supply Co.')
+        ->assertSee('Local Customer')
+        ->set('inlinePayeeQuery', 'supply')
+        ->assertSet('inlinePayeeShowAll', false)
+        ->assertSee('Office Supply Co.')
+        ->assertDontSee('Local Customer');
+});
+
+it('prompts again for an unmatched payee after cancelling', function () {
+    inlineRegisterFor($this)
+        ->call('checkInlinePayee', 'New Supplier')
+        ->assertSet('inlinePayeeModalStep', 'prompt')
+        ->assertSee('No payee named New Supplier was found.')
+        ->call('cancelInlinePayeeWizard')
+        ->assertSet('inlinePayeeModalStep', '')
+        ->assertSet('inlinePayeeQuery', 'New Supplier')
+        ->call('checkInlinePayee', 'New Supplier')
+        ->assertSet('inlinePayeeModalStep', 'prompt');
+});
+
+it('does not record free-text payees without linking a contact', function () {
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->set('inlinePayeeQuery', 'Unknown Supplier')
+        ->set('inlinePayment', '25.00')
+        ->call('saveInlineEntry')
+        ->assertSet('inlinePayeeModalStep', 'prompt');
+
+    expect(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+});
+
+it('creates and selects payees of each available type from the wizard', function (string $type, string $name, array $fields, string $role) {
+    $component = inlineRegisterFor($this)
+        ->set('inlinePayeeQuery', $name)
+        ->call('checkInlinePayee', $name)
+        ->call('beginInlinePayeeCreation')
+        ->set('inlineNewPayeeType', $type)
+        ->call('backInlinePayeeToPrompt')
+        ->assertSet('inlinePayeeModalStep', 'prompt')
+        ->call('beginInlinePayeeCreation')
+        ->set('inlineNewPayeeType', $type)
+        ->call('continueInlinePayeeCreation')
+        ->set('inlineNewPayeeDisplayName', $name);
+
+    $component->call('backInlinePayeeToType')
+        ->assertSet('inlinePayeeModalStep', 'type')
+        ->call('continueInlinePayeeCreation')
+        ->assertSet('inlinePayeeModalStep', 'details');
+
+    foreach ($fields as $field => $value) {
+        $component->set($field, $value);
+    }
+
+    $component->call('saveInlinePayee')
+        ->assertHasNoErrors()
+        ->assertSet('inlinePayeeModalStep', '')
+        ->assertSet('inlinePayeeQuery', $name);
+
+    $contact = Contact::query()->where('display_name', $name)->firstOrFail();
+
+    expect($contact->getAttribute($role))->toBeTrue();
+    $component->assertSet('inlinePayeeContactId', $contact->id);
+
+    foreach ($fields as $field => $value) {
+        $column = match ($field) {
+            'inlineNewPayeeAccountNo' => 'account_no',
+            'inlineNewPayeeTaxNumber' => 'tax_number',
+            'inlineNewPayeeEmployeeId' => 'employee_id',
+            'inlineNewPayeeJobTitle' => 'job_title',
+            'inlineNewPayeeNotes' => 'notes',
+            default => null,
+        };
+        if ($column !== null) {
+            expect($contact->getAttribute($column))->toBe($value);
+        }
+    }
+})->with([
+    'vendor' => ['vendor', 'Inline Vendor', ['inlineNewPayeeAccountNo' => 'V-200', 'inlineNewPayeeTaxNumber' => 'T-200', 'inlineNewPayeeJobTitle' => 'Buyer'], 'is_vendor'],
+    'customer' => ['customer', 'Inline Customer', ['inlineNewPayeeTaxNumber' => 'T-300'], 'is_customer'],
+    'employee' => ['employee', 'Inline Employee', ['inlineNewPayeeEmployeeId' => 'E-400', 'inlineNewPayeeJobTitle' => 'Clerk'], 'is_employee'],
+    'other name' => ['other', 'Inline Other', ['inlineNewPayeeNotes' => 'One-time payee'], 'is_other_name'],
+]);
+
+it('uses the exact matching contact when the typed payee loses focus', function () {
+    $payee = inlineRegisterPayee();
+
+    inlineRegisterFor($this)
+        ->call('checkInlinePayee', 'office supply co.')
+        ->assertSet('inlinePayeeModalStep', '')
+        ->assertSet('inlinePayeeContactId', $payee->id)
+        ->assertSet('inlinePayee', 'Office Supply Co.');
+});
+
+it('creates and posts a cheque when an amount is entered in Payment', function () {
+    $payee = inlineRegisterPayee();
+
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlineMemo', 'Printer paper')
         ->set('inlinePayment', '42.50')
         ->call('saveInlineEntry')
@@ -69,6 +275,7 @@ it('creates and posts a cheque when an amount is entered in Payment', function (
     expect($cheque->status)->toBe(ChequeStatus::Posted)
         ->and($cheque->bank_account_id)->toBe($this->bank->id)
         ->and($cheque->payee_name)->toBe('Office Supply Co.')
+        ->and($cheque->payee_contact_id)->toBe($payee->id)
         ->and((int) $cheque->amount_cents)->toBe(4250)
         ->and($cheque->journalEntry)->not->toBeNull()
         ->and($cheque->lines()->first()->account_id)->toBe($this->expense->id);
@@ -80,10 +287,78 @@ it('creates and posts a cheque when an amount is entered in Payment', function (
         ->assertSeeText('Printer paper');
 });
 
+it('records a blank-payee payment to another bank account as a transfer', function () {
+    $savings = Account::create([
+        'company_id' => $this->company->id,
+        'code' => '9001',
+        'name' => 'Savings',
+        'subtype' => AccountSubtype::Bank,
+        'type' => AccountSubtype::Bank->type(),
+        'normal_balance' => AccountSubtype::Bank->type()->normalBalance(),
+    ]);
+
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $savings->id)
+        ->set('inlinePayment', '65.00')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $transfer = Transfer::query()->where('company_id', $this->company->id)->firstOrFail();
+
+    expect($transfer->status)->toBe(TransferStatus::Posted)
+        ->and($transfer->from_account_id)->toBe($this->bank->id)
+        ->and($transfer->to_account_id)->toBe($savings->id)
+        ->and((int) $transfer->from_amount_cents)->toBe(6500)
+        ->and((int) $transfer->to_amount_cents)->toBe(6500)
+        ->and($transfer->journalEntry)->not->toBeNull()
+        ->and(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+});
+
+it('records a blank-payee deposit from another bank account as a transfer', function () {
+    $savings = Account::create([
+        'company_id' => $this->company->id,
+        'code' => '9002',
+        'name' => 'Savings',
+        'subtype' => AccountSubtype::Bank,
+        'type' => AccountSubtype::Bank->type(),
+        'normal_balance' => AccountSubtype::Bank->type()->normalBalance(),
+    ]);
+
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $savings->id)
+        ->set('inlineDeposit', '80.00')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    $transfer = Transfer::query()->where('company_id', $this->company->id)->firstOrFail();
+
+    expect($transfer->status)->toBe(TransferStatus::Posted)
+        ->and($transfer->from_account_id)->toBe($savings->id)
+        ->and($transfer->to_account_id)->toBe($this->bank->id)
+        ->and((int) $transfer->from_amount_cents)->toBe(8000)
+        ->and((int) $transfer->to_amount_cents)->toBe(8000);
+});
+
+it('shows a payee validation error instead of inserting a cheque with a null payee', function () {
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->set('inlinePayment', '25.00')
+        ->call('saveInlineEntry')
+        ->assertHasErrors('inlinePayeeQuery');
+
+    expect(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+});
+
 it('creates and posts a deposit when an amount is entered in Deposit', function () {
+    $payee = inlineRegisterPayee('Local Customer', 'is_customer');
+
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->income->id)
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlineMemo', 'Cash sales')
         ->set('inlineDeposit', '125.00')
         ->call('saveInlineEntry')
@@ -95,7 +370,8 @@ it('creates and posts a deposit when an amount is entered in Deposit', function 
         ->and($deposit->bank_account_id)->toBe($this->bank->id)
         ->and((int) $deposit->amount_cents)->toBe(12500)
         ->and($deposit->journalEntry)->not->toBeNull()
-        ->and($deposit->lines()->first()->account_id)->toBe($this->income->id);
+        ->and($deposit->lines()->first()->account_id)->toBe($this->income->id)
+        ->and($deposit->lines()->first()->contact_id)->toBe($payee->id);
 });
 
 it('shows a blank entry row in a credit-card register with card transaction labels', function () {
@@ -106,6 +382,8 @@ it('shows a blank entry row in a credit-card register with card transaction labe
 });
 
 it('records a journal entry from an other-asset register', function () {
+    $payee = inlineRegisterPayee();
+
     $account = Account::create([
         'company_id' => $this->company->id,
         'code' => '1590',
@@ -120,6 +398,7 @@ it('records a journal entry from an other-asset register', function () {
         ->assertSeeHtml('data-test="register-inline-entry"')
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->income->id)
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlineDeposit', '75.00')
         ->call('saveInlineEntry')
         ->assertHasNoErrors();
@@ -131,6 +410,7 @@ it('records a journal entry from an other-asset register', function () {
     expect($entry->isPosted())->toBeTrue()
         ->and((int) $assetLine->debit_cents)->toBe(7500)
         ->and((int) $assetLine->credit_cents)->toBe(0)
+        ->and($assetLine->contact_id)->toBe($payee->id)
         ->and((int) $incomeLine->credit_cents)->toBe(7500);
 });
 
@@ -222,10 +502,12 @@ it('records balanced entries in current and other liability registers', function
 });
 
 it('creates and posts an expense when an amount is entered in a card Charge column', function () {
+    $payee = inlineRegisterPayee();
+
     inlineRegisterFor($this, $this->card->id)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlineMemo', 'Printer paper')
         ->set('inlinePayment', '42.50')
         ->call('saveInlineEntry')
@@ -237,14 +519,18 @@ it('creates and posts an expense when an amount is entered in a card Charge colu
     expect($expense->payment_account_id)->toBe($this->card->id)
         ->and($expense->status)->toBe(ExpenseStatus::Posted)
         ->and($expense->payee_name)->toBe('Office Supply Co.')
+        ->and($expense->payee_contact_id)->toBe($payee->id)
         ->and((int) $expense->amount_cents)->toBe(4250)
         ->and((int) $cardLine->credit_cents)->toBe(4250);
 });
 
 it('records a card Credit as a posted journal entry that reduces the card balance', function () {
+    $payee = inlineRegisterPayee();
+
     inlineRegisterFor($this, $this->card->id)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->income->id)
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlineMemo', 'Merchant refund')
         ->set('inlineDeposit', '15.25')
         ->call('saveInlineEntry')
@@ -259,14 +545,17 @@ it('records a card Credit as a posted journal entry that reduces the card balanc
 
     expect($entry->isPosted())->toBeTrue()
         ->and((int) $cardLine->debit_cents)->toBe(1525)
-        ->and((int) $cardLine->credit_cents)->toBe(0);
+        ->and((int) $cardLine->credit_cents)->toBe(0)
+        ->and($cardLine->contact_id)->toBe($payee->id);
 });
 
 it('posts split lines for bank and credit-card register entries', function () {
+    $payee = inlineRegisterPayee();
+
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlinePayment', '40.00')
         ->call('toggleInlineSplit')
         ->set('inlinePayment', '45.00')
@@ -289,7 +578,7 @@ it('posts split lines for bank and credit-card register entries', function () {
 
     inlineRegisterFor($this, $this->card->id)
         ->set('inlineDate', '2026-01-15')
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlinePayment', '40.00')
         ->set('inlineSplitLines', [
             ['account_id' => $this->expense->id, 'amount' => '25.00', 'memo' => 'Card supplies'],
@@ -383,10 +672,12 @@ it('requires exactly one of Payment or Deposit', function () {
 });
 
 it('blocks recording split amounts that are short and reports the difference', function () {
+    $payee = inlineRegisterPayee();
+
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlinePayment', '40.00')
         ->call('toggleInlineSplit')
         ->set('inlineSplitLines.0.account_id', $this->expense->id)
@@ -399,10 +690,12 @@ it('blocks recording split amounts that are short and reports the difference', f
 });
 
 it('blocks recording split amounts that exceed the main amount and reports the difference', function () {
+    $payee = inlineRegisterPayee();
+
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlinePayment', '40.00')
         ->call('toggleInlineSplit')
         ->set('inlineSplitLines.0.account_id', $this->expense->id)
@@ -415,10 +708,12 @@ it('blocks recording split amounts that exceed the main amount and reports the d
 });
 
 it('reverts the inline entry to its initial defaults', function () {
+    $payee = inlineRegisterPayee();
+
     inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
-        ->set('inlinePayee', 'Office Supply Co.')
+        ->call('selectInlinePayee', $payee->id)
         ->set('inlineMemo', 'Supplies')
         ->set('inlinePayment', '40.00')
         ->call('toggleInlineSplit')
@@ -426,6 +721,8 @@ it('reverts the inline entry to its initial defaults', function () {
         ->assertSet('inlineDate', $this->company->currentDateTime()->toDateString())
         ->assertSet('inlineAccountId', null)
         ->assertSet('inlinePayee', '')
+        ->assertSet('inlinePayeeContactId', null)
+        ->assertSet('inlinePayeeQuery', '')
         ->assertSet('inlineMemo', '')
         ->assertSet('inlinePayment', '')
         ->assertSet('inlineDeposit', '')

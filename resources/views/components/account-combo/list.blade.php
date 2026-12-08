@@ -31,11 +31,15 @@
             x-on:mousemove="active = idx"
             x-on:click="pick(row.item)"
             class="flex cursor-pointer items-baseline gap-3 px-3 py-1.5"
+            x-bind:data-test="row.create ? 'account-combo-create-account' : null"
         >
-            <template x-if="row.clear">
+            <template x-if="row.create">
+                <span class="font-medium text-primary" x-text="row.item.name"></span>
+            </template>
+            <template x-if="! row.create && row.clear">
                 <span class="text-muted-foreground" x-text="row.item.name"></span>
             </template>
-            <template x-if="! row.clear">
+            <template x-if="! row.create && ! row.clear">
                 <span class="flex min-w-0 grow items-baseline gap-3" x-bind:class="row.selected ? 'font-medium' : ''">
                     <span class="min-w-18 shrink-0 tabular-nums text-muted-foreground" x-show="row.code !== ''">
                         <template x-for="(part, p) in row.codeParts" :key="p"><span x-bind:class="part.match ? 'font-semibold text-foreground' : ''" x-text="part.text"></span></template>

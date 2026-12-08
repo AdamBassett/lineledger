@@ -11,7 +11,8 @@ use App\Models\Contact;
  * multiple roles, so updating in one role never clears the others.
  *
  * Expected $data shape:
- *   display_name, company_name, first_name, last_name, email, phone,
+ *   display_name, company_name, account_no, first_name, last_name, job_title,
+ *   employee_id, email, phone,
  *   tax_number, notes, is_active,
  *   billing_address: {line1,line2,city,region,postal_code,country},
  *   shipping_address: {...},
@@ -56,6 +57,12 @@ final class SaveContact
             'default_income_account_id' => $data['default_income_account_id'] ?? null,
             'default_expense_account_id' => $data['default_expense_account_id'] ?? null,
         ];
+
+        foreach (['job_title', 'employee_id'] as $employeeField) {
+            if (array_key_exists($employeeField, $data)) {
+                $attributes[$employeeField] = $data[$employeeField];
+            }
+        }
 
         if (array_key_exists('is_active', $data)) {
             $attributes['is_active'] = (bool) $data['is_active'];

@@ -52,19 +52,19 @@ function registerMemos($register): array
     return $register->instance()->lines->map(fn ($l) => $l->journalEntry->memo)->all();
 }
 
-it('lists the newest transactions first by default', function () {
+it('lists the newest transactions last by default', function () {
     $register = registerFor($this);
 
     expect($register->get('sortField'))->toBe('date')
-        ->and($register->get('sortDir'))->toBe('desc')
-        ->and(registerMemos($register))->toBe(['Charlie deposit', 'Alpha payment', 'Bravo deposit']);
+        ->and($register->get('sortDir'))->toBe('asc')
+        ->and(registerMemos($register))->toBe(['Bravo deposit', 'Alpha payment', 'Charlie deposit']);
 });
 
-it('reverses the date order when the Date header is clicked again', function () {
+it('reverses the date order when the Date header is clicked', function () {
     $register = registerFor($this)->call('sortBy', 'date');
 
-    expect($register->get('sortDir'))->toBe('asc')
-        ->and(registerMemos($register))->toBe(['Bravo deposit', 'Alpha payment', 'Charlie deposit']);
+    expect($register->get('sortDir'))->toBe('desc')
+        ->and(registerMemos($register))->toBe(['Charlie deposit', 'Alpha payment', 'Bravo deposit']);
 });
 
 it('sorts by entry number, memo, payment and deposit', function () {
@@ -85,7 +85,7 @@ it('ignores an unknown sort field', function () {
     $register = registerFor($this)->call('sortBy', 'id; drop table users');
 
     expect($register->get('sortField'))->toBe('date')
-        ->and(registerMemos($register))->toBe(['Charlie deposit', 'Alpha payment', 'Bravo deposit']);
+        ->and(registerMemos($register))->toBe(['Bravo deposit', 'Alpha payment', 'Charlie deposit']);
 });
 
 it('shows the true running balance whatever the sort order', function () {
@@ -121,7 +121,7 @@ it('keeps running balances true when cleared rows are hidden', function () {
     $register = registerFor($this)->set('showCleared', false);
     $balances = $register->instance()->runningBalances;
 
-    expect(registerMemos($register))->toBe(['Charlie deposit', 'Alpha payment'])
+    expect(registerMemos($register))->toBe(['Alpha payment', 'Charlie deposit'])
         ->and(array_values($balances))->toEqualCanonicalizing([7500, 57500]);
 });
 

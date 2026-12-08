@@ -1,9 +1,13 @@
 <?php
 
+use App\Actions\Accounting\SaveAccount;
 use App\Actions\Accounting\SaveJournalEntry;
 use App\Actions\Banking\RecordRegisterCredit;
 use App\Actions\Banking\SaveCheque;
 use App\Actions\Banking\SaveDeposit;
+use App\Actions\Banking\SaveTransfer;
+use App\Actions\Contacts\SaveContact;
+use App\Actions\Contacts\SaveOtherName;
 use App\Actions\Purchasing\SaveExpense;
 use App\Enums\AccountSubtype;
 use App\Enums\AccountType;
@@ -12,25 +16,33 @@ use App\Enums\PermissionAction;
 use App\Livewire\Attributes\Requires;
 use App\Models\Account;
 use App\Models\Company;
+use App\Models\Contact;
 use App\Models\JournalEntry;
 use App\Models\JournalLine;
 use App\Rules\MoneyString;
+use App\Rules\ValidAccountParent;
 use App\Services\Banking\AccountCurrencyAmounts;
 use App\Services\Posting\ChequePoster;
 use App\Services\Posting\DepositPoster;
 use App\Services\Posting\DocumentNumberGenerator;
 use App\Services\Posting\ExpensePoster;
 use App\Services\Posting\JournalPoster;
+use App\Services\Posting\TransferPoster;
 use App\Support\Access\CurrentViewer;
 use App\Support\Access\PayrollDetail;
 use App\Support\Access\PermissionSet;
+use App\Support\Access\RouteGate;
 use App\Support\Banking\LastBankAccount;
 use App\Support\Money;
 use App\Support\Preferences\UserPreferences;
 use Flux\Flux;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Livewire\Attributes\Computed;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Attributes\Url;
 use Livewire\Component;
@@ -42,7 +54,7 @@ new #[Title('Bank register')] class extends Component
 
     /** Sortable columns => the direction a first click sorts in. */
     public const SORT_FIELDS = [
-        'date' => 'desc',
+        'date' => 'asc',
         'entry' => 'desc',
         'memo' => 'asc',
         'payment' => 'desc',
@@ -58,7 +70,7 @@ new #[Title('Bank register')] class extends Component
     public string $sortField = 'date';
 
     #[Url(as: 'dir')]
-    public string $sortDir = 'desc';
+    public string $sortDir = 'asc';
 
     public ?int $account_id = null;
 
@@ -66,7 +78,52 @@ new #[Title('Bank register')] class extends Component
 
     public ?int $inlineAccountId = null;
 
+    public string $inlineNewAccountCode = '';
+
+    public string $inlineNewAccountName = '';
+
+    public string $inlineNewAccountSubtype = '';
+
+    public ?int $inlineNewAccountParentId = null;
+
+    public string $inlineNewAccountDescription = '';
+
+    #[Locked]
+    public ?int $inlineAccountPickerSplitIndex = null;
+
     public string $inlinePayee = '';
+
+    public ?int $inlinePayeeContactId = null;
+
+    public string $inlinePayeeQuery = '';
+
+    public bool $inlinePayeeShowAll = false;
+
+    public string $inlinePayeeModalStep = '';
+
+    public string $inlineNewPayeeType = 'vendor';
+
+    public string $inlineNewPayeeDisplayName = '';
+
+    public string $inlineNewPayeeCompanyName = '';
+
+    public string $inlineNewPayeeFirstName = '';
+
+    public string $inlineNewPayeeLastName = '';
+
+    public string $inlineNewPayeeEmail = '';
+
+    public string $inlineNewPayeePhone = '';
+
+    public string $inlineNewPayeeAccountNo = '';
+
+    public string $inlineNewPayeeTaxNumber = '';
+
+    public string $inlineNewPayeeEmployeeId = '';
+
+    public string $inlineNewPayeeJobTitle = '';
+
+    public string $inlineNewPayeeNotes = '';
 
     public string $inlineMemo = '';
 
@@ -121,6 +178,10 @@ new #[Title('Bank register')] class extends Component
         abort_if($this->account_id !== null && ($account === null || ! $this->isRegisterAccount($account)), 404);
 
         unset($this->account);
+        unset($this->inlineCategoryAccounts, $this->inlinePayeeOptions);
+        $this->inlinePayeeShowAll = false;
+        $this->dispatch('close-inline-account-combos');
+        $this->dispatch('close-inline-payee-options');
         LastBankAccount::remember($this->company, $this->account_id);
         $this->resetPage();
     }
@@ -492,6 +553,500 @@ new #[Title('Bank register')] class extends Component
             ->get(['id', 'code', 'name']);
     }
 
+    /**
+     * All non-deleted chart accounts, including inactive accounts, grouped by
+     * their top-level account category for the inline account-creation guide.
+     *
+     * @return list<array{type: AccountType, accounts: Collection<int, Account>}>
+     */
+    #[Computed]
+    public function inlineAccountCodeOverview(): array
+    {
+        $selectedType = AccountSubtype::tryFrom($this->inlineNewAccountSubtype)?->type();
+        $types = $selectedType === null ? AccountType::cases() : [$selectedType];
+        $accounts = Account::query()
+            ->when($selectedType !== null, fn ($query) => $query->where('type', $selectedType->value))
+            ->orderBy('code')
+            ->get(['code', 'name', 'type', 'is_active']);
+
+        return collect($types)
+            ->map(fn (AccountType $type): array => [
+                'type' => $type,
+                'accounts' => $accounts->filter(fn (Account $account): bool => $account->type === $type)->values(),
+            ])
+            ->filter(fn (array $group): bool => $group['accounts']->isNotEmpty())
+            ->values()
+            ->all();
+    }
+
+    public function canCreateInlineAccount(): bool
+    {
+        $permissions = $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+
+        return $permissions->allows(Activity::Accounts, PermissionAction::Create);
+    }
+
+    /**
+     * @return list<array{value: string, label: string}>
+     */
+    #[Computed]
+    public function inlineNewAccountSubtypeOptions(): array
+    {
+        $excluded = [
+            AccountSubtype::AccountsReceivable,
+            AccountSubtype::AccountsPayable,
+            AccountSubtype::UndepositedFunds,
+        ];
+        $selectableTypes = [AccountType::Asset, AccountType::Liability, AccountType::Income, AccountType::Expense];
+
+        return collect(AccountSubtype::cases())
+            ->filter(fn (AccountSubtype $subtype): bool => in_array($subtype->type(), $selectableTypes, true)
+                && ! in_array($subtype, $excluded, true))
+            ->map(fn (AccountSubtype $subtype): array => [
+                'value' => $subtype->value,
+                'label' => $subtype->type()->label().': '.$subtype->label(),
+            ])
+            ->values()
+            ->all();
+    }
+
+    /**
+     * @return Collection<int, Account>
+     */
+    #[Computed]
+    public function inlineNewAccountParentOptions(): Collection
+    {
+        $type = AccountSubtype::tryFrom($this->inlineNewAccountSubtype)?->type();
+
+        return Account::query()
+            ->when($type !== null, fn ($query) => $query->where('type', $type->value))
+            ->orderBy('code')
+            ->get(['id', 'code', 'name']);
+    }
+
+    public function updatedInlineNewAccountSubtype(): void
+    {
+        $this->inlineNewAccountParentId = null;
+        unset($this->inlineNewAccountParentOptions);
+    }
+
+    #[Requires(Activity::Accounts, PermissionAction::Create)]
+    public function openInlineAccountCreate(?int $splitIndex = null, ?string $search = null): void
+    {
+        if ($splitIndex !== null && ! array_key_exists($splitIndex, $this->inlineSplitLines)) {
+            abort(404);
+        }
+
+        $this->inlineAccountPickerSplitIndex = $splitIndex;
+        $this->resetInlineNewAccountForm(trim((string) $search));
+        $this->resetValidation([
+            'inlineNewAccountCode',
+            'inlineNewAccountName',
+            'inlineNewAccountSubtype',
+            'inlineNewAccountParentId',
+            'inlineNewAccountDescription',
+        ]);
+
+        Flux::modal('register-account-create')->show();
+    }
+
+    #[Requires(Activity::Accounts, PermissionAction::Create)]
+    public function saveInlineAccount(): void
+    {
+        $subtypes = array_column($this->inlineNewAccountSubtypeOptions, 'value');
+        $uniqueCode = Rule::unique('accounts', 'code')
+            ->where('company_id', $this->company->id)
+            ->whereNull('deleted_at');
+
+        $validated = $this->validate([
+            'inlineNewAccountCode' => ['required', 'string', 'max:20', $uniqueCode],
+            'inlineNewAccountName' => ['required', 'string', 'max:255'],
+            'inlineNewAccountSubtype' => ['required', 'string', Rule::in($subtypes)],
+            'inlineNewAccountParentId' => [
+                'nullable',
+                'integer',
+                Rule::exists('accounts', 'id')->where('company_id', $this->company->id),
+                new ValidAccountParent($this->company->id, $this->inlineNewAccountSubtype),
+            ],
+            'inlineNewAccountDescription' => ['nullable', 'string'],
+        ]);
+
+        if ($this->inlineAccountPickerSplitIndex !== null
+            && ! array_key_exists($this->inlineAccountPickerSplitIndex, $this->inlineSplitLines)) {
+            abort(404);
+        }
+
+        $account = app(SaveAccount::class)->handle([
+            'code' => $validated['inlineNewAccountCode'],
+            'name' => $validated['inlineNewAccountName'],
+            'subtype' => $validated['inlineNewAccountSubtype'],
+            'parent_id' => $validated['inlineNewAccountParentId'] ?: null,
+            'description' => $validated['inlineNewAccountDescription'] ?: null,
+            'is_active' => true,
+        ]);
+
+        unset($this->inlineCategoryAccounts);
+
+        if ($this->inlineAccountPickerSplitIndex === null) {
+            $this->inlineAccountId = $account->id;
+        } else {
+            $this->inlineSplitLines[$this->inlineAccountPickerSplitIndex]['account_id'] = $account->id;
+        }
+
+        $model = $this->inlineAccountPickerSplitIndex === null
+            ? 'inlineAccountId'
+            : "inlineSplitLines.{$this->inlineAccountPickerSplitIndex}.account_id";
+        $this->dispatch('inline-account-selected', model: $model);
+
+        $this->inlineAccountPickerSplitIndex = null;
+        $this->resetInlineNewAccountForm();
+        Flux::modal('register-account-create')->close();
+        Flux::toast(variant: 'success', text: __('Account saved.'));
+    }
+
+    private function resetInlineNewAccountForm(string $name = ''): void
+    {
+        $this->inlineNewAccountCode = '';
+        $this->inlineNewAccountName = $name;
+        $this->inlineNewAccountSubtype = '';
+        $this->inlineNewAccountParentId = null;
+        $this->inlineNewAccountDescription = '';
+        unset($this->inlineNewAccountParentOptions);
+    }
+
+    /**
+     * Payable contacts matching the current search text, or the full list when requested.
+     *
+     * @return Collection<int, Contact>
+     */
+    #[Computed]
+    public function inlinePayeeOptions(): Collection
+    {
+        $query = trim($this->inlinePayeeQuery);
+
+        if ($query === '' && ! $this->inlinePayeeShowAll) {
+            return collect();
+        }
+
+        $contacts = $this->payableContactsQuery();
+
+        if (! $this->inlinePayeeShowAll) {
+            $contacts->where('display_name', 'like', '%'.$query.'%')->limit(50);
+        }
+
+        return $contacts
+            ->orderBy('display_name')
+            ->get(['id', 'display_name', 'is_customer', 'is_vendor', 'is_employee', 'is_other_name']);
+    }
+
+    public function showAllInlinePayees(): void
+    {
+        $this->inlinePayeeShowAll = true;
+        unset($this->inlinePayeeOptions);
+    }
+
+    /**
+     * Which contact types the current viewer may add from this register.
+     *
+     * @return array<string, array{label: string, role: 'is_vendor'|'is_customer'|'is_employee'|'is_other_name', activity: Activity, route: string}>
+     */
+    #[Computed]
+    public function inlinePayeeCreationOptions(): array
+    {
+        $permissions = $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+        $definitions = [
+            'vendor' => ['label' => __('Vendor'), 'role' => 'is_vendor', 'activity' => Activity::Vendors, 'route' => 'vendors.index'],
+            'customer' => ['label' => __('Customer'), 'role' => 'is_customer', 'activity' => Activity::Customers, 'route' => 'customers.index'],
+            'employee' => ['label' => __('Employee'), 'role' => 'is_employee', 'activity' => Activity::Employees, 'route' => 'employees.index'],
+            'other' => ['label' => __('Other name'), 'role' => 'is_other_name', 'activity' => Activity::OtherLists, 'route' => 'lists.other-names'],
+        ];
+
+        return array_filter($definitions, function (array $definition, string $type) use ($permissions): bool {
+            $canCreateType = $permissions->allows($definition['activity'], PermissionAction::Create)
+                && RouteGate::reaches($definition['route'], $this->company, Auth::user());
+
+            if ($type === 'other') {
+                return $canCreateType || $this->canCreateInlinePayment() || $this->canCreateInlineDeposit();
+            }
+
+            return $canCreateType;
+        }, ARRAY_FILTER_USE_BOTH);
+    }
+
+    public function updatedInlinePayeeQuery(string $value): void
+    {
+        $this->inlinePayeeShowAll = false;
+
+        if ($this->inlinePayeeContactId !== null
+            && mb_strtolower(trim($value)) !== mb_strtolower(trim($this->inlinePayee))) {
+            $this->inlinePayeeContactId = null;
+            $this->inlinePayee = '';
+        }
+
+        $this->resetErrorBag(['inlinePayeeContactId', 'inlinePayeeQuery']);
+    }
+
+    public function selectInlinePayee(int $id): void
+    {
+        $contact = $this->payableContactsQuery()->find($id);
+
+        if ($contact === null) {
+            return;
+        }
+
+        $this->inlinePayeeContactId = (int) $contact->id;
+        $this->inlinePayee = (string) $contact->display_name;
+        $this->inlinePayeeQuery = (string) $contact->display_name;
+        $this->inlinePayeeShowAll = false;
+        $this->inlinePayeeModalStep = '';
+        $this->resetErrorBag(['inlinePayeeContactId', 'inlineNewPayeeDisplayName']);
+        unset($this->inlinePayeeOptions);
+        $this->dispatch('close-inline-payee-options');
+    }
+
+    public function checkInlinePayee(?string $value = null): void
+    {
+        $name = trim($value ?? $this->inlinePayeeQuery);
+        $this->inlinePayeeQuery = $name;
+        $this->inlinePayeeShowAll = false;
+
+        if ($name === '') {
+            $this->inlinePayeeContactId = null;
+            $this->inlinePayee = '';
+
+            return;
+        }
+
+        $this->resetErrorBag('inlinePayeeQuery');
+
+        if ($this->inlinePayeeContactId !== null) {
+            $selected = $this->payableContactsQuery()->find($this->inlinePayeeContactId);
+
+            if ($selected && mb_strtolower(trim($selected->display_name)) === mb_strtolower($name)) {
+                $this->inlinePayee = (string) $selected->display_name;
+
+                return;
+            }
+        }
+
+        $this->inlinePayeeContactId = null;
+
+        $matches = $this->matchingInlinePayees($name);
+        if ($matches->count() === 1) {
+            $this->selectInlinePayee((int) $matches->first()->id);
+
+            return;
+        }
+
+        if ($matches->count() > 1) {
+            $this->addError('inlinePayeeQuery', __('More than one payee has this name. Choose one from the search list.'));
+            $this->dispatch('focus-inline-register-payee');
+
+            return;
+        }
+
+        $this->resetInlineNewPayeeDraft($name);
+        $this->inlinePayeeModalStep = 'prompt';
+        Flux::modal('inline-register-payee-wizard')->show();
+    }
+
+    public function beginInlinePayeeCreation(): void
+    {
+        $name = trim($this->inlinePayeeQuery);
+        if ($name === '') {
+            $this->cancelInlinePayeeWizard();
+
+            return;
+        }
+
+        $matches = $this->matchingInlinePayees($name);
+        if ($matches->count() === 1) {
+            $this->selectInlinePayee((int) $matches->first()->id);
+            Flux::modal('inline-register-payee-wizard')->close();
+
+            return;
+        }
+
+        if ($matches->count() > 1) {
+            $this->addError('inlinePayeeQuery', __('More than one payee has this name. Choose one from the search list.'));
+            Flux::modal('inline-register-payee-wizard')->close();
+            $this->dispatch('focus-inline-register-payee');
+
+            return;
+        }
+
+        $options = $this->inlinePayeeCreationOptions;
+        if ($options === []) {
+            $this->addError('inlinePayeeQuery', __('You do not have permission to add a payee.'));
+
+            return;
+        }
+
+        $this->resetInlineNewPayeeDraft($name);
+        $this->inlineNewPayeeType = (string) array_key_first($options);
+        $this->inlinePayeeModalStep = 'type';
+    }
+
+    public function continueInlinePayeeCreation(): void
+    {
+        if (! array_key_exists($this->inlineNewPayeeType, $this->inlinePayeeCreationOptions)) {
+            $this->addError('inlineNewPayeeType', __('Choose a payee type you are allowed to add.'));
+
+            return;
+        }
+
+        $this->inlinePayeeModalStep = 'details';
+        $this->resetErrorBag();
+    }
+
+    public function backInlinePayeeToPrompt(): void
+    {
+        $this->inlinePayeeModalStep = 'prompt';
+        $this->resetErrorBag();
+    }
+
+    public function backInlinePayeeToType(): void
+    {
+        $this->inlinePayeeModalStep = 'type';
+        $this->resetErrorBag();
+    }
+
+    public function cancelInlinePayeeWizard(): void
+    {
+        $this->inlinePayeeModalStep = '';
+        Flux::modal('inline-register-payee-wizard')->close();
+    }
+
+    public function refocusInlinePayee(): void
+    {
+        $this->dispatch('focus-inline-register-payee');
+    }
+
+    public function saveInlinePayee(): void
+    {
+        $options = $this->inlinePayeeCreationOptions;
+        $definition = $options[$this->inlineNewPayeeType] ?? null;
+
+        if ($definition === null) {
+            abort(403);
+        }
+
+        $rules = [
+            'inlineNewPayeeDisplayName' => ['required', 'string', 'max:255'],
+            'inlineNewPayeeCompanyName' => ['nullable', 'string', 'max:255'],
+            'inlineNewPayeeFirstName' => ['nullable', 'string', 'max:'.($this->inlineNewPayeeType === 'employee' ? 100 : 255)],
+            'inlineNewPayeeLastName' => ['nullable', 'string', 'max:'.($this->inlineNewPayeeType === 'employee' ? 100 : 255)],
+            'inlineNewPayeeEmail' => ['nullable', 'email', 'max:255'],
+            'inlineNewPayeePhone' => ['nullable', 'string', 'max:50'],
+            'inlineNewPayeeJobTitle' => ['nullable', 'string', 'max:255'],
+        ];
+
+        if ($this->inlineNewPayeeType === 'vendor') {
+            $rules['inlineNewPayeeAccountNo'] = ['nullable', 'string', 'max:100'];
+            $rules['inlineNewPayeeTaxNumber'] = ['nullable', 'string', 'max:50'];
+        } elseif ($this->inlineNewPayeeType === 'customer') {
+            $rules['inlineNewPayeeTaxNumber'] = ['nullable', 'string', 'max:50'];
+        } elseif ($this->inlineNewPayeeType === 'employee') {
+            $rules['inlineNewPayeeEmployeeId'] = ['nullable', 'string', 'max:50'];
+        } else {
+            $rules['inlineNewPayeeNotes'] = ['nullable', 'string'];
+        }
+
+        $validated = $this->validate($rules);
+        $name = trim($validated['inlineNewPayeeDisplayName']);
+
+        $matches = $this->matchingInlinePayees($name);
+        if ($matches->count() === 1) {
+            $this->selectInlinePayee((int) $matches->first()->id);
+            Flux::modal('inline-register-payee-wizard')->close();
+
+            return;
+        }
+
+        if ($matches->count() > 1) {
+            $this->addError('inlineNewPayeeDisplayName', __('More than one payee has this name. Choose one from the search list.'));
+
+            return;
+        }
+
+        $data = [
+            'display_name' => $name,
+            'company_name' => trim($validated['inlineNewPayeeCompanyName'] ?? '') ?: null,
+            'first_name' => trim($validated['inlineNewPayeeFirstName'] ?? '') ?: null,
+            'last_name' => trim($validated['inlineNewPayeeLastName'] ?? '') ?: null,
+            'job_title' => trim($validated['inlineNewPayeeJobTitle'] ?? '') ?: null,
+            'email' => trim($validated['inlineNewPayeeEmail'] ?? '') ?: null,
+            'phone' => trim($validated['inlineNewPayeePhone'] ?? '') ?: null,
+        ];
+
+        if ($this->inlineNewPayeeType === 'other') {
+            $contact = app(SaveOtherName::class)->handle([
+                'display_name' => $name,
+                'notes' => $validated['inlineNewPayeeNotes'] ?? null,
+            ]);
+        } else {
+            if ($this->inlineNewPayeeType === 'vendor') {
+                $data['account_no'] = trim($validated['inlineNewPayeeAccountNo'] ?? '') ?: null;
+                $data['tax_number'] = trim($validated['inlineNewPayeeTaxNumber'] ?? '') ?: null;
+            } elseif ($this->inlineNewPayeeType === 'customer') {
+                $data['tax_number'] = trim($validated['inlineNewPayeeTaxNumber'] ?? '') ?: null;
+            } elseif ($this->inlineNewPayeeType === 'employee') {
+                $data['employee_id'] = trim($validated['inlineNewPayeeEmployeeId'] ?? '') ?: null;
+                $data['job_title'] = trim($validated['inlineNewPayeeJobTitle'] ?? '') ?: null;
+            }
+
+            $contact = app(SaveContact::class)->handle($data, $definition['role']);
+        }
+
+        $this->selectInlinePayee((int) $contact->id);
+        Flux::modal('inline-register-payee-wizard')->close();
+        Flux::toast(variant: 'success', text: __('Payee added and selected.'));
+    }
+
+    /**
+     * @return Builder<Contact>
+     */
+    protected function payableContactsQuery(): Builder
+    {
+        return Contact::query()
+            ->where('is_active', true)
+            ->where(fn ($query) => $query
+                ->where('is_vendor', true)
+                ->orWhere('is_employee', true)
+                ->orWhere('is_customer', true)
+                ->orWhere('is_other_name', true));
+    }
+
+    /**
+     * @return Collection<int, Contact>
+     */
+    protected function matchingInlinePayees(string $name): Collection
+    {
+        $needle = mb_strtolower(trim($name));
+
+        return $this->payableContactsQuery()
+            ->where(fn ($query) => $query->where('display_name', $name)->orWhere('display_name', 'like', $name))
+            ->get(['id', 'display_name'])
+            ->filter(fn (Contact $contact) => mb_strtolower(trim($contact->display_name)) === $needle)
+            ->values();
+    }
+
+    protected function resetInlineNewPayeeDraft(string $name): void
+    {
+        $this->inlineNewPayeeDisplayName = $name;
+        $this->inlineNewPayeeCompanyName = '';
+        $this->inlineNewPayeeFirstName = '';
+        $this->inlineNewPayeeLastName = '';
+        $this->inlineNewPayeeEmail = '';
+        $this->inlineNewPayeePhone = '';
+        $this->inlineNewPayeeAccountNo = '';
+        $this->inlineNewPayeeTaxNumber = '';
+        $this->inlineNewPayeeEmployeeId = '';
+        $this->inlineNewPayeeJobTitle = '';
+        $this->inlineNewPayeeNotes = '';
+        $this->resetErrorBag();
+    }
+
     public function canCreateInlineCheque(): bool
     {
         $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
@@ -504,10 +1059,13 @@ new #[Title('Bank register')] class extends Component
         $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
 
         return match ($this->account?->subtype) {
-            AccountSubtype::Bank => $this->viewerPermissions->allows(Activity::Deposits, PermissionAction::Create),
-            AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
+            AccountSubtype::Bank => $this->viewerPermissions->allows(Activity::Deposits, PermissionAction::Create)
+                || $this->canCreateInlineTransfer(),
+            AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create)
+                || $this->canCreateInlineTransfer(),
             default => $this->isJournalRegisterAccount()
-                && $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
+                && ($this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create)
+                    || $this->canCreateInlineTransfer()),
         };
     }
 
@@ -516,11 +1074,20 @@ new #[Title('Bank register')] class extends Component
         $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
 
         return match ($this->account?->subtype) {
-            AccountSubtype::Bank => $this->canCreateInlineCheque(),
-            AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Expenses, PermissionAction::Create),
+            AccountSubtype::Bank => $this->canCreateInlineCheque() || $this->canCreateInlineTransfer(),
+            AccountSubtype::CreditCard => $this->viewerPermissions->allows(Activity::Expenses, PermissionAction::Create)
+                || $this->canCreateInlineTransfer(),
             default => $this->isJournalRegisterAccount()
-                && $this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create),
+                && ($this->viewerPermissions->allows(Activity::Journal, PermissionAction::Create)
+                    || $this->canCreateInlineTransfer()),
         };
+    }
+
+    public function canCreateInlineTransfer(): bool
+    {
+        $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+
+        return $this->viewerPermissions->allows(Activity::Transfers, PermissionAction::Create);
     }
 
     public function toggleInlineSplit(): void
@@ -566,6 +1133,11 @@ new #[Title('Bank register')] class extends Component
         $this->inlineDate = $this->company->currentDateTime()->toDateString();
         $this->inlineAccountId = null;
         $this->inlinePayee = '';
+        $this->inlinePayeeContactId = null;
+        $this->inlinePayeeQuery = '';
+        $this->inlinePayeeShowAll = false;
+        $this->inlinePayeeModalStep = '';
+        $this->resetInlineNewPayeeDraft('');
         $this->inlineMemo = '';
         $this->inlinePayment = '';
         $this->inlineDeposit = '';
@@ -669,15 +1241,24 @@ new #[Title('Bank register')] class extends Component
         }
     }
 
-    #[Requires([Activity::Cheques, Activity::Deposits, Activity::Expenses, Activity::Journal], PermissionAction::Create)]
+    #[Requires([Activity::Cheques, Activity::Deposits, Activity::Expenses, Activity::Journal, Activity::Transfers], PermissionAction::Create)]
     public function saveInlineEntry(
         ChequePoster $chequePoster,
         DepositPoster $depositPoster,
         ExpensePoster $expensePoster,
         RecordRegisterCredit $recordRegisterCredit,
         SaveJournalEntry $saveJournalEntry,
+        SaveTransfer $saveTransfer,
         JournalPoster $journalPoster,
+        TransferPoster $transferPoster,
     ): void {
+        if (trim($this->inlinePayeeQuery) !== '' && $this->inlinePayeeContactId === null) {
+            $this->checkInlinePayee($this->inlinePayeeQuery);
+            if ($this->inlinePayeeContactId === null) {
+                return;
+            }
+        }
+
         $hasPayment = filled($this->inlinePayment);
         $hasDeposit = filled($this->inlineDeposit);
         $isCreditCard = $this->account?->subtype === AccountSubtype::CreditCard;
@@ -700,7 +1281,7 @@ new #[Title('Bank register')] class extends Component
         $validated = $this->validate([
             'inlineDate' => ['required', 'date'],
             'inlineAccountId' => $hasSplitLines ? ['nullable', 'integer'] : ['required', 'integer', $categoryAccountRule],
-            'inlinePayee' => ['nullable', 'string', 'max:255'],
+            'inlinePayeeContactId' => ['nullable', 'integer'],
             'inlineMemo' => ['nullable', 'string'],
             'inlinePayment' => ['nullable', 'string', new MoneyString],
             'inlineDeposit' => ['nullable', 'string', new MoneyString],
@@ -713,6 +1294,17 @@ new #[Title('Bank register')] class extends Component
         $registerAccount = $this->account;
         if (! $registerAccount || ! $registerAccount->is_active || ! $this->isRegisterAccount($registerAccount)) {
             $this->addError('inlineEntry', __('Select an active register account.'));
+
+            return;
+        }
+
+        $payeeContactId = $validated['inlinePayeeContactId'] ?? null;
+        $payeeContact = $payeeContactId !== null
+            ? $this->payableContactsQuery()->find((int) $payeeContactId)
+            : null;
+
+        if ($payeeContactId !== null && $payeeContact === null) {
+            $this->addError('inlinePayeeContactId', __('Choose an active payee from this organization.'));
 
             return;
         }
@@ -785,17 +1377,59 @@ new #[Title('Bank register')] class extends Component
             return;
         }
 
+        $transferCounterpart = count($sourceLines) === 1
+            ? $categoryAccounts->get((int) $sourceLines[0]['account_id'])
+            : null;
+        $isTransfer = $transferCounterpart !== null
+            && Account::query()->transferAccounts()->whereKey($registerAccount->id)->exists()
+            && Account::query()->transferAccounts()->whereKey($transferCounterpart->id)->exists();
+
+        if ($isTransfer) {
+            $registerCurrency = $registerAccount->currency_code ?? $this->company->currency_code;
+            $counterpartCurrency = $transferCounterpart->currency_code ?? $this->company->currency_code;
+            if ($registerCurrency !== $counterpartCurrency) {
+                $this->addError('inlineEntry', __('Cross-currency transfers require separate amounts. Use the Transfers form.'));
+
+                return;
+            }
+        }
+
         $isBank = $registerAccount->subtype === AccountSubtype::Bank;
-        $isCheque = $hasPayment && $isBank;
+        $isCheque = $hasPayment && $isBank && ! $isTransfer;
         $isExpense = $hasPayment && $isCreditCard;
-        $isDeposit = $hasDeposit && $isBank;
+        $isDeposit = $hasDeposit && $isBank && ! $isTransfer;
         $isCardCredit = $hasDeposit && $isCreditCard;
         $isJournalEntry = $this->isJournalRegisterAccount($registerAccount);
         $memo = trim((string) ($validated['inlineMemo'] ?? '')) ?: null;
-        $payee = trim((string) ($validated['inlinePayee'] ?? '')) ?: null;
+        $payee = $payeeContact?->display_name;
+        $payeeContactId = $payeeContact?->id;
+        $viewerPermissions = $this->viewerPermissions ??= CurrentViewer::permissions($this->company);
+
+        if ($isTransfer) {
+            abort_unless($this->canCreateInlineTransfer(), 403);
+        } elseif ($isCheque) {
+            abort_unless($this->canCreateInlineCheque(), 403);
+            if ($payee === null) {
+                $this->addError('inlinePayeeQuery', __('Choose a payee, or select an account enabled for transfers.'));
+
+                return;
+            }
+        } elseif ($isExpense) {
+            abort_unless($viewerPermissions->allows(Activity::Expenses, PermissionAction::Create), 403);
+            if ($payee === null) {
+                $this->addError('inlinePayeeQuery', __('Choose a payee for this expense.'));
+
+                return;
+            }
+        } elseif ($isDeposit) {
+            abort_unless($viewerPermissions->allows(Activity::Deposits, PermissionAction::Create), 403);
+        } elseif ($isCardCredit || $isJournalEntry) {
+            abort_unless($viewerPermissions->allows(Activity::Journal, PermissionAction::Create), 403);
+        }
 
         try {
             DB::transaction(function () use (
+                $isTransfer,
                 $isCheque,
                 $isExpense,
                 $isDeposit,
@@ -809,18 +1443,43 @@ new #[Title('Bank register')] class extends Component
                 $validated,
                 $memo,
                 $payee,
+                $payeeContactId,
                 $chequePoster,
                 $depositPoster,
                 $expensePoster,
                 $recordRegisterCredit,
                 $saveJournalEntry,
                 $journalPoster,
+                $saveTransfer,
+                $transferPoster,
+                $transferCounterpart,
             ): void {
+                if ($isTransfer) {
+                    $registerIsSource = $registerAccount->subtype === AccountSubtype::CreditCard
+                        ? $hasPayment
+                        : ($this->isLiabilityRegister($registerAccount) ? $hasDeposit : $hasPayment);
+                    $fromAccount = $registerIsSource ? $registerAccount : $transferCounterpart;
+                    $toAccount = $registerIsSource ? $transferCounterpart : $registerAccount;
+                    $transfer = $saveTransfer->handle([
+                        'from_account_id' => $fromAccount->id,
+                        'to_account_id' => $toAccount->id,
+                        'transfer_date' => $validated['inlineDate'],
+                        'from_amount_cents' => $amount->cents,
+                        'to_amount_cents' => $amount->cents,
+                        'memo' => $memo ?? ($sourceLines[0]['memo'] ?? null),
+                    ]);
+
+                    $transferPoster->post($transfer);
+
+                    return;
+                }
+
                 if ($isCheque) {
                     $cheque = app(SaveCheque::class)->handle([
                         'bank_account_id' => $registerAccount->id,
                         'cheque_no' => app(DocumentNumberGenerator::class)->nextChequeNumber($this->company, $registerAccount->id),
                         'cheque_date' => $validated['inlineDate'],
+                        'payee_contact_id' => $payeeContactId,
                         'payee_name' => $payee,
                         'memo' => $memo,
                         'lines' => $sourceLines,
@@ -835,6 +1494,7 @@ new #[Title('Bank register')] class extends Component
                     $expense = app(SaveExpense::class)->handle([
                         'payment_account_id' => $registerAccount->id,
                         'expense_date' => $validated['inlineDate'],
+                        'payee_contact_id' => $payeeContactId,
                         'payee_name' => $payee,
                         'memo' => $memo,
                         'lines' => $sourceLines,
@@ -850,7 +1510,10 @@ new #[Title('Bank register')] class extends Component
                         'bank_account_id' => $registerAccount->id,
                         'deposit_date' => $validated['inlineDate'],
                         'memo' => $memo,
-                        'lines' => $sourceLines,
+                        'lines' => array_map(
+                            fn (array $line) => [...$line, 'contact_id' => $payeeContactId],
+                            $sourceLines,
+                        ),
                     ]);
 
                     $depositPoster->post($deposit);
@@ -864,6 +1527,7 @@ new #[Title('Bank register')] class extends Component
                         $sourceLines,
                         $validated['inlineDate'],
                         $memo,
+                        $payeeContactId,
                     );
 
                     return;
@@ -876,6 +1540,7 @@ new #[Title('Bank register')] class extends Component
                     $entryMemo = collect([$payee, $memo])->filter()->implode(' — ');
                     $journalLines = [[
                         'account_id' => $registerAccount->id,
+                        'contact_id' => $payeeContactId,
                         'debit_cents' => $registerDebit,
                         'credit_cents' => $registerCredit,
                         'memo' => $memo ?? $payee,
@@ -908,6 +1573,7 @@ new #[Title('Bank register')] class extends Component
 
         LastBankAccount::remember($this->company, $registerAccount->id);
         Flux::toast(variant: 'success', text: match (true) {
+            $isTransfer => __('Transfer posted.'),
             $isCheque => __('Cheque posted.'),
             $isExpense => __('Credit-card charge posted.'),
             $isDeposit => __('Deposit posted.'),
@@ -919,7 +1585,7 @@ new #[Title('Bank register')] class extends Component
     }
 }; ?>
 
-<section class="w-full">
+<section class="flex h-full min-h-0 w-full flex-col">
     @php
         $foreignCurrency = $this->foreignCurrency();
         $amounts = $this->amounts;
@@ -928,6 +1594,7 @@ new #[Title('Bank register')] class extends Component
             && ! in_array($this->account->subtype, [AccountSubtype::AccountsReceivable, AccountSubtype::UndepositedFunds, AccountSubtype::Bank, AccountSubtype::CreditCard], true)
             && ($this->account->type === AccountType::Asset || $this->isLiabilityRegister());
         $liabilityRegister = $this->isLiabilityRegister();
+        $canCreateInlineAccount = $this->canCreateInlineAccount();
     @endphp
 
     <div class="mb-6 flex flex-wrap items-end justify-between gap-4">
@@ -981,9 +1648,11 @@ new #[Title('Bank register')] class extends Component
         <flux:switch wire:model.live="showCleared" :label="__('Show cleared')" />
     </div>
 
-    <div class="overflow-x-auto rounded-lg border border-border">
+    <x-account-combo.options key="inlineCategoryAccounts" :options="$this->inlineCategoryAccounts" />
+
+    <div class="min-h-0 flex-1 overflow-auto rounded-lg border border-border">
         <table class="w-full text-sm">
-            <thead class="bg-muted">
+            <thead class="sticky top-0 z-10 bg-muted">
                 <tr>
                     <th class="px-3 py-2 text-left"><x-sort-header field="date" :current-field="$sortField" :current-dir="$sortDir" :label="__('Date')" /></th>
                     <th class="px-3 py-2 text-left"><x-sort-header field="entry" :current-field="$sortField" :current-dir="$sortDir" :label="__('Entry #')" /></th>
@@ -1079,7 +1748,7 @@ new #[Title('Bank register')] class extends Component
                             AccountSubtype::OtherLiability,
                         ], true))
                     && ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit()))
-                    <tr data-test="register-inline-entry" class="bg-muted/30 align-top">
+                    <tr data-test="register-inline-entry" class="sticky bottom-0 z-10 bg-muted align-top">
                         <td class="px-2 py-2">
                             <div class="space-y-2">
                                 <flux:input type="date" wire:model="inlineDate" aria-label="{{ __('Date') }}" class="h-10 w-full" data-test="inline-entry-date" />
@@ -1091,8 +1760,108 @@ new #[Title('Bank register')] class extends Component
                         <td class="px-3 py-2 text-muted-foreground">—</td>
                         <td class="px-2 py-2">
                             <div class="min-w-[480px] space-y-2">
-                                @if ($this->canCreateInlinePayment())
-                                    <flux:input wire:model="inlinePayee" :placeholder="__('Payee')" aria-label="{{ __('Payee') }}" class="w-full" data-test="inline-entry-payee" />
+                                @if ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit())
+                                    <div
+                                        x-data="{
+                                            open: false,
+                                            active: -1,
+                                            items() { return Array.from($root.querySelectorAll('[data-inline-payee-nav]')); },
+                                            move(delta) {
+                                                this.open = true;
+                                                const items = this.items();
+                                                if (items.length === 0) return;
+                                                this.active = (this.active + delta + items.length) % items.length;
+                                                items.forEach((item, index) => item.classList.toggle('bg-muted', index === this.active));
+                                                items[this.active]?.scrollIntoView({ block: 'nearest' });
+                                            },
+                                            enter() {
+                                                const items = this.items();
+                                                if (this.open && items.length > 0) (items[this.active] ?? items[0]).click();
+                                            },
+                                            toggleDisclosure() {
+                                                this.open = !this.open;
+                                                this.active = -1;
+                                                if (this.open) this.$wire.showAllInlinePayees();
+                                                this.$nextTick(() => {
+                                                    this.$refs.inlinePayee?.focus();
+                                                    this.$refs.inlinePayee?.select();
+                                                });
+                                            },
+                                        }"
+                                        x-on:click.outside="open = false"
+                                        x-on:keydown.escape.window="open = false"
+                                        x-on:close-inline-payee-options.window="open = false; active = -1"
+                                        x-on:focus-inline-register-payee.window="$nextTick(() => $refs.inlinePayee?.focus())"
+                                        class="relative w-full"
+                                        wire:ignore.self
+                                        data-test="inline-payee-combo"
+                                    >
+                                        <flux:input
+                                            wire:model.live.debounce.150ms="inlinePayeeQuery"
+                                            x-ref="inlinePayee"
+                                            x-on:input="active = -1; open = $el.value.trim().length > 0"
+                                            x-on:blur="if (!$root.contains($event.relatedTarget)) { $wire.checkInlinePayee($el.value); open = false }"
+                                            x-on:keydown.arrow-down.prevent="if ($el.value.trim()) move(1)"
+                                            x-on:keydown.arrow-up.prevent="if ($el.value.trim()) move(-1)"
+                                            x-on:keydown.enter.prevent="enter()"
+                                            autocomplete="off"
+                                            :placeholder="__('Payee')"
+                                            aria-label="{{ __('Payee') }}"
+                                            role="combobox"
+                                            aria-autocomplete="list"
+                                            aria-controls="inline-payee-options"
+                                            x-bind:aria-expanded="open ? 'true' : 'false'"
+                                            class="w-full pr-9"
+                                            data-test="inline-entry-payee"
+                                        />
+                                        <button
+                                            type="button"
+                                            x-ref="inlinePayeeDisclosure"
+                                            x-on:mousedown.prevent
+                                            x-on:click.prevent.stop="toggleDisclosure()"
+                                            aria-label="{{ __('Show all payees') }}"
+                                            title="{{ __('Show all payees') }}"
+                                            aria-controls="inline-payee-options"
+                                            class="absolute inset-y-0 right-0 z-10 inline-flex w-9 items-center justify-center rounded-r-md text-muted-foreground hover:text-foreground"
+                                            data-test="inline-payee-disclosure"
+                                        >
+                                            <flux:icon.chevron-down aria-hidden="true" class="size-4" />
+                                        </button>
+                                        <div
+                                            x-show="open"
+                                            x-cloak
+                                            data-escape-guard
+                                            x-transition.opacity.duration.100ms
+                                            id="inline-payee-options"
+                                            role="listbox"
+                                            class="absolute left-0 right-0 top-full z-20 mt-1 max-h-60 overflow-auto rounded-md border border-border bg-card py-1 shadow-lg"
+                                        >
+                                            @forelse ($this->inlinePayeeOptions as $payeeOption)
+                                                <button
+                                                    type="button"
+                                                    wire:click="selectInlinePayee({{ $payeeOption->id }})"
+                                                    wire:key="inline-payee-option-{{ $payeeOption->id }}"
+                                                    x-on:mousedown.prevent
+                                                    data-inline-payee-nav
+                                                    class="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm hover:bg-muted"
+                                                    data-test="inline-payee-option"
+                                                >
+                                                    <span class="truncate">{{ $payeeOption->display_name }}</span>
+                                                    <span class="flex shrink-0 items-center gap-1">
+                                                        @foreach (app(\App\Support\Contacts\ContactLinkResolver::class)->roleLabels($payeeOption) as $role)
+                                                            <flux:badge size="sm" :color="$role['color']">{{ $role['label'] }}</flux:badge>
+                                                        @endforeach
+                                                    </span>
+                                                </button>
+                                            @empty
+                                                @if ($inlinePayeeQuery !== '')
+                                                    <div class="px-3 py-2 text-sm text-muted-foreground">{{ __('No matching payees.') }}</div>
+                                                @endif
+                                            @endforelse
+                                        </div>
+                                    </div>
+                                    @error('inlinePayeeQuery') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                                    @error('inlinePayeeContactId') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
                                 @endif
                                 @if ($inlineSplitLines !== [] && $inlineSplitExpanded)
                                     <div class="min-w-[720px] space-y-2" data-test="inline-split-editor">
@@ -1104,12 +1873,19 @@ new #[Title('Bank register')] class extends Component
                                         @foreach ($inlineSplitLines as $index => $splitLine)
                                             <div class="grid grid-cols-12 items-start gap-2" wire:key="inline-split-line-{{ $index }}" data-test="inline-split-line">
                                                 <div class="col-span-4">
-                                                    <flux:select wire:model="inlineSplitLines.{{ $index }}.account_id" aria-label="{{ __('Account') }}" data-test="inline-split-account">
-                                                        <flux:select.option value="">{{ __('Choose account') }}</flux:select.option>
-                                                        @foreach ($this->inlineCategoryAccounts as $categoryAccount)
-                                                            <flux:select.option :value="$categoryAccount->id">{{ $categoryAccount->code }} — {{ $categoryAccount->displayName() }}</flux:select.option>
-                                                        @endforeach
-                                                    </flux:select>
+                                                    <x-account-combo
+                                                        model="inlineSplitLines.{{ $index }}.account_id"
+                                                        options="inlineCategoryAccounts"
+                                                        :placeholder="__('Choose account')"
+                                                        :type-to-search="true"
+                                                        :disclosure="true"
+                                                        :create-action="$canCreateInlineAccount ? 'openInlineAccountCreate' : null"
+                                                        :create-argument="$index"
+                                                        :create-label="__('Add account')"
+                                                        class="w-full"
+                                                        aria-label="{{ __('Account') }}"
+                                                        data-test="inline-split-account"
+                                                    />
                                                     @error("inlineSplitLines.{$index}.account_id") <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
                                                 </div>
                                                 <div class="col-span-3">
@@ -1141,12 +1917,18 @@ new #[Title('Bank register')] class extends Component
                                     <flux:text data-test="inline-split-summary">{{ __('Split details saved') }}</flux:text>
                                 @else
                                     <div class="flex gap-2">
-                                        <flux:select wire:model="inlineAccountId" aria-label="{{ __('Account') }}" class="min-w-0 flex-1" data-test="inline-entry-account">
-                                            <flux:select.option value="">{{ __('Choose account') }}</flux:select.option>
-                                            @foreach ($this->inlineCategoryAccounts as $categoryAccount)
-                                                <flux:select.option :value="$categoryAccount->id">{{ $categoryAccount->code }} — {{ $categoryAccount->displayName() }}</flux:select.option>
-                                            @endforeach
-                                        </flux:select>
+                                        <x-account-combo
+                                            model="inlineAccountId"
+                                            options="inlineCategoryAccounts"
+                                            :placeholder="__('Choose account')"
+                                            :type-to-search="true"
+                                            :disclosure="true"
+                                            :create-action="$canCreateInlineAccount ? 'openInlineAccountCreate' : null"
+                                            :create-label="__('Add account')"
+                                            class="min-w-0 flex-1"
+                                            aria-label="{{ __('Account') }}"
+                                            data-test="inline-entry-account"
+                                        />
                                         <flux:input wire:model="inlineMemo" :placeholder="__('Memo')" aria-label="{{ __('Memo') }}" class="min-w-0 flex-1" data-test="inline-entry-memo" />
                                     </div>
                                 @endif
@@ -1186,4 +1968,201 @@ new #[Title('Bank register')] class extends Component
     </div>
 
     <div class="mt-4">{{ $this->lines->links() }}</div>
+
+    <flux:modal name="inline-register-payee-wizard" class="max-w-xl" wire:close="refocusInlinePayee" data-test="inline-payee-wizard">
+        @if ($inlinePayeeModalStep === 'prompt')
+            <div class="space-y-5">
+                <div>
+                    <flux:heading size="lg">{{ __('Payee not found') }}</flux:heading>
+                    <flux:text class="mt-2">{{ __('No payee named :name was found. Would you like to add it?', ['name' => $inlineNewPayeeDisplayName]) }}</flux:text>
+                </div>
+                @error('inlinePayeeQuery') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                <div class="flex justify-end gap-2">
+                    <flux:button type="button" variant="ghost" wire:click="cancelInlinePayeeWizard" data-test="inline-payee-cancel">
+                        {{ __('Cancel') }}
+                    </flux:button>
+                    <flux:button type="button" variant="primary" wire:click="beginInlinePayeeCreation" data-test="inline-payee-add">
+                        {{ __('Add payee') }}
+                    </flux:button>
+                </div>
+            </div>
+        @elseif ($inlinePayeeModalStep === 'type')
+            <div class="space-y-5">
+                <div>
+                    <flux:heading size="lg">{{ __('Choose payee type') }}</flux:heading>
+                    <flux:text class="mt-2">{{ __('Choose the type of payee you want to add.') }}</flux:text>
+                </div>
+                <div class="space-y-2">
+                    @foreach ($this->inlinePayeeCreationOptions as $type => $option)
+                        <label class="flex cursor-pointer items-center gap-3 rounded-md border border-border px-3 py-2">
+                            <input type="radio" wire:model="inlineNewPayeeType" value="{{ $type }}" data-test="inline-payee-type" />
+                            <span>{{ $option['label'] }}</span>
+                        </label>
+                    @endforeach
+                </div>
+                @error('inlineNewPayeeType') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                <div class="flex justify-between gap-2">
+                    <flux:button type="button" variant="ghost" wire:click="backInlinePayeeToPrompt">{{ __('Back') }}</flux:button>
+                    <div class="flex gap-2">
+                        <flux:button type="button" variant="ghost" wire:click="cancelInlinePayeeWizard">{{ __('Cancel') }}</flux:button>
+                        <flux:button type="button" variant="primary" wire:click="continueInlinePayeeCreation" data-test="inline-payee-next">{{ __('Next') }}</flux:button>
+                    </div>
+                </div>
+            </div>
+        @elseif ($inlinePayeeModalStep === 'details')
+            <form wire:submit="saveInlinePayee" class="space-y-5" data-test="inline-payee-details">
+                <div>
+                    <flux:heading size="lg">{{ __('Add payee details') }}</flux:heading>
+                    <flux:text class="mt-2">{{ __('Enter the details for this payee.') }}</flux:text>
+                </div>
+                <flux:input wire:model="inlineNewPayeeDisplayName" :label="__('Display name')" required maxlength="255" data-test="inline-payee-display-name" />
+                @error('inlineNewPayeeDisplayName') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+
+                @if (in_array($inlineNewPayeeType, ['vendor', 'customer'], true))
+                    <flux:input wire:model="inlineNewPayeeCompanyName" :label="__('Company name')" maxlength="255" />
+                    @error('inlineNewPayeeCompanyName') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                @endif
+
+                @if ($inlineNewPayeeType !== 'other')
+                    <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                        <div>
+                            <flux:input wire:model="inlineNewPayeeFirstName" :label="__('First name')" :maxlength="$inlineNewPayeeType === 'employee' ? 100 : 255" />
+                            @error('inlineNewPayeeFirstName') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                        <div>
+                            <flux:input wire:model="inlineNewPayeeLastName" :label="__('Last name')" :maxlength="$inlineNewPayeeType === 'employee' ? 100 : 255" />
+                            @error('inlineNewPayeeLastName') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                        <div>
+                            <flux:input wire:model="inlineNewPayeeEmail" type="email" :label="__('Email')" maxlength="255" />
+                            @error('inlineNewPayeeEmail') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                        <div>
+                            <flux:input wire:model="inlineNewPayeePhone" :label="__('Phone')" maxlength="50" />
+                            @error('inlineNewPayeePhone') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                        <div>
+                            <flux:input wire:model="inlineNewPayeeJobTitle" :label="__('Job title')" maxlength="255" />
+                            @error('inlineNewPayeeJobTitle') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                    </div>
+                @endif
+
+                @if ($inlineNewPayeeType === 'vendor')
+                    <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                        <div>
+                            <flux:input wire:model="inlineNewPayeeAccountNo" :label="__('Account no.')" maxlength="100" />
+                            @error('inlineNewPayeeAccountNo') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                        <div>
+                            <flux:input wire:model="inlineNewPayeeTaxNumber" :label="__('Tax number')" maxlength="50" />
+                            @error('inlineNewPayeeTaxNumber') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                    </div>
+                @elseif ($inlineNewPayeeType === 'customer')
+                    <flux:input wire:model="inlineNewPayeeTaxNumber" :label="__('Business / Tax number')" maxlength="50" />
+                    @error('inlineNewPayeeTaxNumber') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                @elseif ($inlineNewPayeeType === 'employee')
+                    <flux:input wire:model="inlineNewPayeeEmployeeId" :label="__('Employee ID')" maxlength="50" />
+                    @error('inlineNewPayeeEmployeeId') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                @else
+                    <flux:textarea wire:model="inlineNewPayeeNotes" :label="__('Notes')" rows="3" />
+                    @error('inlineNewPayeeNotes') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                @endif
+
+                <div class="flex justify-between gap-2">
+                    <flux:button type="button" variant="ghost" wire:click="backInlinePayeeToType">{{ __('Back') }}</flux:button>
+                    <div class="flex gap-2">
+                        <flux:button type="button" variant="ghost" wire:click="cancelInlinePayeeWizard">{{ __('Cancel') }}</flux:button>
+                        <flux:button type="submit" variant="primary" wire:loading.attr="disabled" wire:target="saveInlinePayee" data-test="inline-payee-save">
+                            {{ __('Add payee') }}
+                        </flux:button>
+                    </div>
+                </div>
+            </form>
+        @endif
+    </flux:modal>
+
+    <flux:modal name="register-account-create" class="max-w-6xl" data-test="register-account-create">
+        <form wire:submit="saveInlineAccount" class="space-y-5">
+            <div>
+                <flux:heading size="lg">{{ __('New account') }}</flux:heading>
+                <flux:subheading>{{ __('Add an account to the Chart of Accounts.') }}</flux:subheading>
+            </div>
+
+            <div class="grid grid-cols-[18rem_minmax(0,1fr)] items-start gap-5">
+                <aside aria-label="{{ __('Chart of Accounts') }}" data-test="inline-account-chart-sidebar">
+                    <flux:heading size="sm" class="mb-2">{{ __('Chart of Accounts') }}</flux:heading>
+                    <div class="max-h-[65vh] overflow-y-auto rounded-md border border-border p-2">
+                        @foreach ($this->inlineAccountCodeOverview as $group)
+                            <section class="mb-2 last:mb-0" data-test="inline-account-chart-group-{{ $group['type']->value }}">
+                                <h3 class="sticky top-0 z-10 bg-card px-1 py-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+                                    {{ $group['type']->label() }}
+                                </h3>
+                                <ul class="space-y-0">
+                                    @foreach ($group['accounts'] as $account)
+                                        <li
+                                            class="grid grid-cols-[3.5rem_minmax(0,1fr)] gap-1 py-0 text-[11px] leading-4 {{ $account->is_active ? '' : 'opacity-50' }}"
+                                            title="{{ $account->code }} — {{ $account->displayName() }}"
+                                            data-test="inline-account-chart-row"
+                                        >
+                                            <span class="font-mono tabular-nums text-muted-foreground">{{ $account->code }}</span>
+                                            <span class="truncate">{{ $account->displayName() }}</span>
+                                        </li>
+                                    @endforeach
+                                </ul>
+                            </section>
+                        @endforeach
+                    </div>
+                </aside>
+
+                <div class="min-w-0 space-y-4">
+                    <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+                        <div>
+                            <flux:input wire:model="inlineNewAccountCode" :label="__('Code')" required maxlength="20" data-test="inline-new-account-code" />
+                            @error('inlineNewAccountCode') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                        <div class="md:col-span-2">
+                            <flux:input wire:model="inlineNewAccountName" :label="__('Name')" required maxlength="255" data-test="inline-new-account-name" />
+                            @error('inlineNewAccountName') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                        </div>
+                    </div>
+
+                    <div>
+                        <flux:select wire:model.live="inlineNewAccountSubtype" :label="__('Type')" required data-test="inline-new-account-subtype">
+                            <flux:select.option value="">{{ __('— Select —') }}</flux:select.option>
+                            @foreach ($this->inlineNewAccountSubtypeOptions as $option)
+                                <flux:select.option :value="$option['value']">{{ $option['label'] }}</flux:select.option>
+                            @endforeach
+                        </flux:select>
+                        @error('inlineNewAccountSubtype') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                    </div>
+
+                    <div>
+                        <flux:select wire:model="inlineNewAccountParentId" :label="__('Parent account (optional)')" data-test="inline-new-account-parent">
+                            <flux:select.option value="">{{ __('— None —') }}</flux:select.option>
+                            @foreach ($this->inlineNewAccountParentOptions as $parent)
+                                <flux:select.option :value="$parent->id">{{ $parent->code }} — {{ $parent->displayName() }}</flux:select.option>
+                            @endforeach
+                        </flux:select>
+                        @error('inlineNewAccountParentId') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                    </div>
+
+                    <div>
+                        <flux:textarea wire:model="inlineNewAccountDescription" :label="__('Description')" rows="2" />
+                        @error('inlineNewAccountDescription') <flux:text class="text-red-600">{{ $message }}</flux:text> @enderror
+                    </div>
+
+                    <div class="flex justify-end gap-2">
+                        <flux:modal.close>
+                            <flux:button variant="filled">{{ __('Cancel') }}</flux:button>
+                        </flux:modal.close>
+                        <flux:button type="submit" variant="primary" wire:loading.attr="disabled" wire:target="saveInlineAccount" data-test="inline-new-account-save">
+                            {{ __('Save') }}
+                        </flux:button>
+                    </div>
+                </div>
+            </div>
+        </form>
+    </flux:modal>
 </section>
