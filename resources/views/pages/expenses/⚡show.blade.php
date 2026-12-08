@@ -140,7 +140,7 @@ new #[Title('Expense')] class extends Component {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-            @if ($expense->status === ExpenseStatus::Draft)
+            @if ($expense->status !== ExpenseStatus::Void)
                 @reaches('expenses.edit')
                 <flux:button variant="primary" class="!hidden lg:!inline-flex" :href="route('expenses.edit', ['company' => $company->slug, 'expense' => $expense->id])" wire:navigate data-test="edit-expense-button">
                     {{ __('Edit') }}
@@ -151,7 +151,7 @@ new #[Title('Expense')] class extends Component {
             <flux:dropdown align="end">
                 <flux:button icon:trailing="chevron-down" data-test="expense-actions-menu">{{ __('Actions') }}</flux:button>
                 <flux:menu>
-                    @if ($expense->status === ExpenseStatus::Draft)
+                    @if ($expense->status !== ExpenseStatus::Void)
                         @reaches('expenses.edit')
                         <flux:menu.item class="lg:hidden" icon="pencil" :href="route('expenses.edit', ['company' => $company->slug, 'expense' => $expense->id])" wire:navigate data-test="edit-expense-menu-item">
                             {{ __('Edit') }}

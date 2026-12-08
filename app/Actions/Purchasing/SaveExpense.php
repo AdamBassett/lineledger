@@ -15,8 +15,8 @@ use Illuminate\Support\Facades\DB;
  * the amount. Shared by the Livewire form and the API. Does NOT post — the
  * caller decides whether to hand the result to ExpensePoster.
  *
- * Only draft expenses may be edited; ExpensePoster has no repost path, so a
- * posted expense must be voided and recreated (mirrors the cheque flow).
+ * Draft and posted expenses may be edited; posted edits must be followed by
+ * ExpensePoster::repost() in the same transaction. Voided expenses are frozen.
  *
  * Expected $data shape (cents-based, framework-agnostic):
  *   payment_account_id: int       (bank asset, credit card, or loan liability — see Account::scopeExpensePaymentSources)
@@ -68,6 +68,10 @@ final class SaveExpense
             ];
 
             if ($expense && $expense->exists) {
+                if ($expense->status === ExpenseStatus::Void) {
+                    throw new PostingValidationException(__('Voided expenses cannot be edited.'));
+                }
+
                 $expense->update($header);
             } else {
                 $expense = Expense::create($header + [

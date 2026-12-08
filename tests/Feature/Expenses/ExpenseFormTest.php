@@ -148,6 +148,48 @@ it('keeps the line description when posting', function () {
         ->and($exp->lines->first()->description)->toBe('Hosting');
 });
 
+it('edits a posted expense and rebuilds its journal entry in place', function () {
+    Livewire::test('pages::expenses.form', ['company' => $this->company])
+        ->set('payment_account_id', $this->bank->id)
+        ->set('payee_name', 'Cloud Host')
+        ->set('lines', [expenseLineInput($this->expenseAccount->id)])
+        ->call('postExpense')
+        ->assertHasNoErrors();
+
+    $exp = Expense::firstOrFail();
+    $entryId = $exp->journal_entry_id;
+    $newExpenseAccount = Account::query()
+        ->where('subtype', AccountSubtype::Expense->value)
+        ->whereKeyNot($this->expenseAccount->id)
+        ->firstOrFail();
+
+    Livewire::test('pages::expenses.show', ['company' => $this->company, 'expense' => $exp])
+        ->assertSeeHtml('data-test="edit-expense-button"')
+        ->assertSee(route('expenses.edit', ['company' => $this->company->slug, 'expense' => $exp->id]));
+
+    Livewire::test('pages::expenses.form', ['company' => $this->company, 'expense' => $exp])
+        ->assertSeeText('Save changes')
+        ->set('reference', 'TXN-10')
+        ->set('payee_name', 'Updated Cloud Host')
+        ->set('lines', [[...expenseLineInput($newExpenseAccount->id), 'amount' => '125.00']])
+        ->call('postExpense')
+        ->assertHasNoErrors();
+
+    $exp->refresh();
+    $entry = $exp->journalEntry()->with('lines')->firstOrFail();
+
+    expect($exp->status)->toBe(ExpenseStatus::Posted)
+        ->and($exp->reference)->toBe('TXN-10')
+        ->and($exp->payee_name)->toBe('Updated Cloud Host')
+        ->and((int) $exp->amount_cents)->toBe(12500)
+        ->and($entry->id)->toBe($entryId)
+        ->and($entry->isBalanced())->toBeTrue()
+        ->and((int) $entry->lines->firstWhere('account_id', $this->bank->id)->credit_cents)->toBe(12500)
+        ->and($this->bank->fresh()->balance_cents)->toBe(-12500)
+        ->and($this->expenseAccount->fresh()->balance_cents)->toBe(0)
+        ->and($newExpenseAccount->fresh()->balance_cents)->toBe(12500);
+});
+
 it('offers only accounts switched on with Use to pay expenses under Paid from', function () {
     $loan = expensePaidFromAccount('2780', 'Shareholder Loan', AccountSubtype::CurrentLiability, forExpenses: true);
     $pettyCash = expensePaidFromAccount('1050', 'Petty Cash', AccountSubtype::CurrentAsset, forExpenses: true);

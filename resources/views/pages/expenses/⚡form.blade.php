@@ -26,8 +26,10 @@ use App\Support\Tax\LineTaxOverrides;
 use Flux\Flux;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 use Livewire\Attributes\Computed;
+use Livewire\Attributes\Locked;
 use Livewire\Attributes\Title;
 use Livewire\Component;
 use Livewire\WithFileUploads;
@@ -43,6 +45,9 @@ new #[Title('Expense')] class extends Component
     public Company $company;
 
     public ?Expense $expense = null;
+
+    #[Locked]
+    public bool $wasPostedOnMount = false;
 
     public ?int $payment_account_id = null;
 
@@ -77,9 +82,9 @@ new #[Title('Expense')] class extends Component
 
         if ($expense && $expense->exists) {
             abort_if($expense->status === ExpenseStatus::Void, 403);
-            abort_if($expense->journal_entry_id, 403, 'Posted expenses cannot be edited. Void and re-create.');
 
             $this->expense = $expense->load('lines');
+            $this->wasPostedOnMount = $expense->journal_entry_id !== null;
             $this->payment_account_id = $expense->payment_account_id;
             $this->payment_method_id = $expense->payment_method_id;
             $this->reference = $expense->reference ?? '';
@@ -227,6 +232,12 @@ new #[Title('Expense')] class extends Component
 
     public function saveDraft(): void
     {
+        if ($this->wasPostedOnMount || $this->expense?->journal_entry_id) {
+            $this->addError('lines', __('Posted expenses must be saved with Save changes.'));
+
+            return;
+        }
+
         if ($this->finishIfAlreadyPosted()) {
             return;
         }
@@ -238,27 +249,53 @@ new #[Title('Expense')] class extends Component
 
     public function postExpense(ExpensePoster $poster): void
     {
-        if ($this->finishIfAlreadyPosted()) {
+        $wasPosted = $this->wasPostedOnMount;
+
+        if (! $wasPosted && $this->finishIfAlreadyPosted()) {
             return;
         }
 
-        $this->persist();
+        $previousTaxCodeIds = $wasPosted
+            ? $this->expense->lines
+                ->flatMap(fn ($line) => [$line->tax_code_id, $line->secondary_tax_code_id])
+                ->filter()
+                ->unique()
+                ->values()
+                ->all()
+            : [];
+        $previousPaymentAccountId = (int) ($this->expense?->payment_account_id ?? $this->payment_account_id);
 
         try {
-            $poster->post($this->expense);
+            if ($wasPosted) {
+                DB::transaction(function () use ($poster, $previousTaxCodeIds, $previousPaymentAccountId): void {
+                    $this->persist();
+                    $poster->repost($this->expense, $previousTaxCodeIds, $previousPaymentAccountId);
+                });
+            } else {
+                $this->persist();
+                $poster->post($this->expense);
+            }
         } catch (PeriodLockedException $e) {
+            if ($wasPosted) {
+                $this->expense = Expense::query()->findOrFail($this->expense->id);
+            }
+
             if (! $this->offerPeriodLockOverride($e, 'postExpense')) {
                 $this->addError('lines', $e->getMessage());
             }
 
             return;
         } catch (RuntimeException $e) {
+            if ($wasPosted) {
+                $this->expense = Expense::query()->findOrFail($this->expense->id);
+            }
+
             $this->addError('lines', $e->getMessage());
 
             return;
         }
 
-        Flux::toast(variant: 'success', text: __('Expense posted.'));
+        Flux::toast(variant: 'success', text: $wasPosted ? __('Expense updated.') : __('Expense posted.'));
         $this->redirectRoute('expenses.show', ['company' => $this->company->slug, 'expense' => $this->expense->id], navigate: true);
     }
 
@@ -712,8 +749,12 @@ new #[Title('Expense')] class extends Component
             <flux:button variant="filled" type="button" icon="plus" wire:click="addLine">{{ __('Add line') }}</flux:button>
 
             <div class="flex gap-2">
-                <flux:button variant="filled" type="button" wire:click="saveDraft" data-test="save-draft-button">{{ __('Save draft') }}</flux:button>
-                <flux:button variant="primary" type="submit" data-test="post-expense-button">{{ __('Post expense') }}</flux:button>
+                @if ($wasPostedOnMount)
+                    <flux:button variant="primary" type="submit" data-test="post-expense-button">{{ __('Save changes') }}</flux:button>
+                @else
+                    <flux:button variant="filled" type="button" wire:click="saveDraft" data-test="save-draft-button">{{ __('Save draft') }}</flux:button>
+                    <flux:button variant="primary" type="submit" data-test="post-expense-button">{{ __('Post expense') }}</flux:button>
+                @endif
             </div>
         </div>
     </form>

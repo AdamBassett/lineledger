@@ -6,11 +6,14 @@ use App\Enums\AuditAction;
 use App\Enums\ExpenseStatus;
 use App\Exceptions\Posting\AlreadyPostedException;
 use App\Exceptions\Posting\PeriodLockedException;
+use App\Exceptions\Posting\UnbalancedJournalException;
+use App\Models\Account;
 use App\Models\Expense;
 use App\Models\JournalEntry;
 use App\Services\Audit\AccountingAuditRecorder;
 use App\Services\Audit\AuditMute;
 use App\Services\Currency\ExchangeRateService;
+use App\Services\Reconciliation\BankReconciliationLockGuard;
 use App\Services\Tax\TaxPeriodLockGuard;
 use App\Support\Banking\BankLineMemo;
 use App\Support\Currency;
@@ -28,7 +31,8 @@ use RuntimeException;
  * Mirrors {@see ChequePoster}; the structural difference is that the credit
  * leg is the chosen payment account (which may be a credit card or loan), and the
  * document carries a payment method for expense-report filtering. Like the
- * cheque, there is no repost path — a posted expense is voided and recreated.
+ * cheque, posted expenses can be edited in place by rebuilding their journal
+ * entry while retaining its source link.
  */
 class ExpensePoster
 {
@@ -42,6 +46,7 @@ class ExpensePoster
         protected AccountingAuditRecorder $auditRecorder,
         protected TaxPeriodLockGuard $taxLockGuard,
         protected ExchangeRateService $exchangeRates,
+        protected BankReconciliationLockGuard $reconciliationLockGuard,
     ) {}
 
     public function post(Expense $expense): JournalEntry
@@ -107,6 +112,112 @@ class ExpensePoster
                     'payment_method_id' => $expense->payment_method_id !== null ? (int) $expense->payment_method_id : null,
                     'journal_entry_id' => (int) $entry->id,
                     'journal' => AccountingAuditRecorder::snapshotJournalEntry($entry),
+                ],
+                $entry,
+            );
+
+            return $entry;
+        }));
+    }
+
+    /**
+     * Rebuild a posted expense's journal entry in place. The original source
+     * tax codes and payment account are supplied by the editor before it saves
+     * the updated expense lines/header.
+     *
+     * @param  iterable<int|null>  $previousTaxCodeIds
+     */
+    public function repost(Expense $expense, iterable $previousTaxCodeIds, int $previousPaymentAccountId): JournalEntry
+    {
+        return DB::transaction(fn () => AuditMute::silence(function () use ($expense, $previousTaxCodeIds, $previousPaymentAccountId) {
+            $expense->load('lines.taxCode.agency', 'lines.secondaryTaxCode.agency', 'paymentAccount', 'company', 'journalEntry.lines');
+
+            if (! $expense->journal_entry_id) {
+                throw new RuntimeException('Expense has not been posted yet — call post() instead.');
+            }
+
+            if ($expense->status === ExpenseStatus::Void) {
+                throw new RuntimeException('Cannot repost a voided expense.');
+            }
+
+            $entry = $expense->journalEntry;
+            $journalBefore = AccountingAuditRecorder::snapshotJournalEntry($entry);
+            $lockDate = $expense->company->lock_date;
+
+            $originalEntryDate = CarbonImmutable::parse($entry->entry_date);
+            $newEntryDate = CarbonImmutable::parse($expense->expense_date);
+
+            foreach ([$originalEntryDate, $newEntryDate] as $date) {
+                if ($expense->company->isLockedFor($date)) {
+                    throw PeriodLockedException::for($date, CarbonImmutable::parse($lockDate));
+                }
+            }
+
+            $taxCodeIds = $expense->lines
+                ->pluck('tax_code_id')
+                ->merge($expense->lines->pluck('secondary_tax_code_id'))
+                ->merge($previousTaxCodeIds)
+                ->merge($entry->lines->pluck('tax_code_id'))
+                ->filter()
+                ->unique()
+                ->values();
+
+            $this->taxLockGuard->ensureNotFiled((int) $expense->company_id, $taxCodeIds, $originalEntryDate);
+            $this->taxLockGuard->ensureNotFiled((int) $expense->company_id, $taxCodeIds, $newEntryDate);
+
+            $expense->recalculateAmount();
+
+            if ($expense->lines->isEmpty() || $expense->amount_cents <= 0) {
+                throw new RuntimeException('Expense has no lines or zero amount; cannot repost.');
+            }
+
+            $this->reconciliationLockGuard->ensureLinesNotReconciled((int) $expense->company_id, $entry->lines);
+
+            $oldAccountIds = $entry->lines->pluck('account_id')->all();
+            $dateChanged = $originalEntryDate->toDateString() !== $newEntryDate->toDateString();
+            $paymentAccountChanged = $previousPaymentAccountId !== (int) $expense->payment_account_id;
+
+            if ($dateChanged || $paymentAccountChanged) {
+                $expense->forceFill(['fx_rate' => null, 'home_amount_cents' => null])->save();
+            }
+
+            $entry->forceFill([
+                'entry_date' => $expense->expense_date,
+                'memo' => 'Expense'.($expense->reference ? ' '.$expense->reference : '').' — '.$expense->payee_name,
+            ])->save();
+
+            $entry->lines()->delete();
+
+            $this->buildExpenseLines($expense, $entry);
+
+            $entry->refresh();
+
+            if (! $entry->isBalanced()) {
+                throw UnbalancedJournalException::from($entry->totalDebitsCents(), $entry->totalCreditsCents());
+            }
+
+            $this->journalPoster->ensureLineAccountsInCompany($entry);
+
+            foreach (array_unique([...$oldAccountIds, ...$entry->lines->pluck('account_id')->all()]) as $id) {
+                Account::withoutGlobalScopes()->find($id)?->recomputeBalance();
+            }
+
+            $entry = $entry->fresh();
+
+            $this->auditRecorder->record(
+                (int) $expense->company_id,
+                AuditAction::ExpenseReposted,
+                $expense,
+                [
+                    'reference' => $expense->reference,
+                    'expense_date' => optional($expense->expense_date)->toDateString(),
+                    'payee_name' => $expense->payee_name,
+                    'amount_cents' => (int) $expense->amount_cents,
+                    'payment_account_id' => (int) $expense->payment_account_id,
+                    'payment_method_id' => $expense->payment_method_id !== null ? (int) $expense->payment_method_id : null,
+                    'journal_entry_id' => (int) $entry->id,
+                    'journal_before' => $journalBefore,
+                    'journal_after' => AccountingAuditRecorder::snapshotJournalEntry($entry),
                 ],
                 $entry,
             );

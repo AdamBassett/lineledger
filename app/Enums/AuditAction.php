@@ -80,6 +80,7 @@ enum AuditAction: string
     case ChequeVoided = 'cheque.voided';
 
     case ExpensePosted = 'expense.posted';
+    case ExpenseReposted = 'expense.reposted';
     case ExpenseVoided = 'expense.voided';
     case ExpenseDeleted = 'expense.deleted';
 

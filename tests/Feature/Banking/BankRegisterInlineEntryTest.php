@@ -534,7 +534,7 @@ it('records balanced entries in current and other liability registers', function
 it('creates and posts an expense when an amount is entered in a card Charge column', function () {
     $payee = inlineRegisterPayee();
 
-    inlineRegisterFor($this, $this->card->id)
+    $register = inlineRegisterFor($this, $this->card->id)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->expense->id)
         ->call('selectInlinePayee', $payee->id)
@@ -552,6 +552,9 @@ it('creates and posts an expense when an amount is entered in a card Charge colu
         ->and($expense->payee_contact_id)->toBe($payee->id)
         ->and((int) $expense->amount_cents)->toBe(4250)
         ->and((int) $cardLine->credit_cents)->toBe(4250);
+
+    $register->assertSeeHtml('href="'.route('expenses.show', ['company' => $this->company->slug, 'expense' => $expense->id]).'"')
+        ->assertSeeHtml('>View</a>');
 });
 
 it('records a card Credit as a posted journal entry that reduces the card balance', function () {

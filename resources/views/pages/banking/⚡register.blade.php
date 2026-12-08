@@ -19,6 +19,7 @@ use App\Models\Cheque;
 use App\Models\Company;
 use App\Models\Contact;
 use App\Models\Deposit;
+use App\Models\Expense;
 use App\Models\JournalEntry;
 use App\Models\JournalLine;
 use App\Models\Transfer;
@@ -406,6 +407,7 @@ new #[Title('Bank register')] class extends Component
             $source instanceof Transfer => route('transfers.show', ['company' => $this->company->slug, 'transfer' => $source->id]),
             $source instanceof Cheque => route('cheques.show', ['company' => $this->company->slug, 'cheque' => $source->id]),
             $source instanceof Deposit => route('deposits.show', ['company' => $this->company->slug, 'deposit' => $source->id]),
+            $source instanceof Expense => route('expenses.show', ['company' => $this->company->slug, 'expense' => $source->id]),
             default => route('journal.show', ['company' => $this->company->slug, 'entry' => $entry->id]),
         };
     }
