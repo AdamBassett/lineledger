@@ -45,7 +45,9 @@ it('dispatches a refresh event when saving', function () {
 
 it('refreshes the sidebar-nav island when preferences change', function () {
     $component = Livewire::actingAs($this->user)
+        ->withCookie('sidebar_show_all', '1')
         ->test('sidebar-nav')
+        ->assertSet('showAll', true)
         ->assertSee('Transfers');
 
     NavPreference::create([
@@ -55,6 +57,7 @@ it('refreshes the sidebar-nav island when preferences change', function () {
     ]);
 
     $component->dispatch('sidebar-nav-updated')
+        ->assertSet('showAll', false)
         ->assertDontSee('Transfers');
 });
 
@@ -167,6 +170,30 @@ it('drops a group automatically when all its items are hidden', function () {
         ->get(route('dashboard'))
         ->assertOk()
         ->assertDontSee('data-sidebar-group="banking"', escape: false);
+});
+
+it('hides subsection headings and their group when all links are turned off', function () {
+    $this->company->update([
+        'address_country' => 'CA',
+        'features_payroll' => true,
+    ]);
+    $this->company->refresh();
+    app()->instance('current_company', $this->company);
+
+    $payroll = collect(SidebarNavCatalog::forUser($this->company->fresh(), $this->user))
+        ->firstWhere('key', 'payroll');
+
+    foreach (collect($payroll['items'])->reject(fn (array $item) => $item['section'] ?? false) as $item) {
+        NavPreference::create([
+            'company_id' => $this->company->id,
+            'user_id' => $this->user->id,
+            'item_key' => $item['key'],
+        ]);
+    }
+
+    Livewire::actingAs($this->user)
+        ->test('sidebar-nav')
+        ->assertDontSee('data-sidebar-group="payroll"', escape: false);
 });
 
 it('keeps preferences isolated per user', function () {

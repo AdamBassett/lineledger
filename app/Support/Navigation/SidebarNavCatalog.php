@@ -227,21 +227,27 @@ class SidebarNavCatalog
             fn (array $item): bool => ($item['section'] ?? false) || ! isset($item['route']) || RouteGate::reaches($item['route'], $company, $user),
         ));
 
-        $kept = [];
-
-        foreach ($items as $index => $item) {
-            $next = $items[$index + 1] ?? null;
-
-            if (($item['section'] ?? false) && ($next === null || ($next['section'] ?? false))) {
-                continue;
-            }
-
-            $kept[] = $item;
-        }
-
-        $group['items'] = $kept;
+        $group['items'] = self::withoutEmptySections($items);
 
         return $group;
+    }
+
+    /**
+     * Remove subsection labels that no longer have a visible link beneath them.
+     *
+     * @param  list<NavItem>  $items
+     * @return list<NavItem>
+     */
+    public static function withoutEmptySections(array $items): array
+    {
+        $items = array_values($items);
+
+        return array_values(array_filter(
+            $items,
+            fn (array $item, int $index): bool => ! ($item['section'] ?? false)
+                || (isset($items[$index + 1]) && ! ($items[$index + 1]['section'] ?? false)),
+            ARRAY_FILTER_USE_BOTH,
+        ));
     }
 
     /**

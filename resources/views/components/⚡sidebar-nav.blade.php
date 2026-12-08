@@ -52,6 +52,9 @@ new class extends Component
     #[On('sidebar-nav-updated')]
     public function refresh(): void
     {
+        $this->showAll = false;
+        Cookie::queue('sidebar_show_all', '0', 60 * 24 * 365);
+
         unset($this->groups, $this->hidden);
     }
 
@@ -116,12 +119,12 @@ new class extends Component
         @php
             $visibleItems = (! $this->showAll && in_array($group['key'], $this->hidden, true))
                 ? []
-                : array_values(array_filter(
+                : SidebarNavCatalog::withoutEmptySections(array_values(array_filter(
                     $group['items'],
                     fn ($item) => $this->showAll
                         || ($item['section'] ?? false)
                         || ! in_array($item['key'], $this->hidden, true),
-                ));
+                )));
         @endphp
         @if ($visibleItems !== [])
             <flux:sidebar.group expandable :expanded="in_array($group['key'], $this->openGroups, true)" :heading="$group['label']" class="grid" data-sidebar-group="{{ $group['key'] }}">

@@ -5,6 +5,7 @@ use App\Models\NavPreference;
 use App\Support\Navigation\SidebarNavCatalog;
 use Flux\Flux;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cookie;
 use Livewire\Attributes\Computed;
 use Livewire\Attributes\Title;
 use Livewire\Component;
@@ -91,6 +92,7 @@ new #[Title('Sidebar settings')] class extends Component
             ]);
         }
 
+        Cookie::queue('sidebar_show_all', '0', 60 * 24 * 365);
         $this->dispatch('sidebar-nav-updated');
 
         Flux::toast(variant: 'success', text: __('Sidebar updated.'));
@@ -111,6 +113,7 @@ new #[Title('Sidebar settings')] class extends Component
             $this->visible[$safeKey] = true;
         }
 
+        Cookie::queue('sidebar_show_all', '0', 60 * 24 * 365);
         $this->dispatch('sidebar-nav-updated');
 
         Flux::toast(variant: 'success', text: __('Sidebar reset to defaults.'));
