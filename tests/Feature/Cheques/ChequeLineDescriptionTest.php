@@ -37,6 +37,30 @@ it('keeps the line description when saving a draft cheque', function () {
     expect(Cheque::firstOrFail()->lines->first()->description)->toBe('Snow removal');
 });
 
+it('keeps the cheque number blank when the number field is left blank', function () {
+    Livewire::test('pages::cheques.form', ['company' => $this->company])
+        ->set('cheque_no', '')
+        ->set('payee_contact_id', $this->payee->id)
+        ->set('lines.0.account_id', $this->expense->id)
+        ->set('lines.0.amount', '120.00')
+        ->call('saveDraft')
+        ->assertHasNoErrors();
+
+    expect(Cheque::firstOrFail()->cheque_no)->toBe('');
+});
+
+it('preserves a manually entered cheque number', function () {
+    Livewire::test('pages::cheques.form', ['company' => $this->company])
+        ->set('cheque_no', 'MANUAL-902')
+        ->set('payee_contact_id', $this->payee->id)
+        ->set('lines.0.account_id', $this->expense->id)
+        ->set('lines.0.amount', '120.00')
+        ->call('saveDraft')
+        ->assertHasNoErrors();
+
+    expect(Cheque::firstOrFail()->cheque_no)->toBe('MANUAL-902');
+});
+
 it('keeps the line description when posting a cheque, and memos the expense leg with it', function () {
     Livewire::test('pages::cheques.form', ['company' => $this->company])
         ->set('payee_contact_id', $this->payee->id)

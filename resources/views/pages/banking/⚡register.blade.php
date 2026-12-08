@@ -15,16 +15,18 @@ use App\Enums\Activity;
 use App\Enums\PermissionAction;
 use App\Livewire\Attributes\Requires;
 use App\Models\Account;
+use App\Models\Cheque;
 use App\Models\Company;
 use App\Models\Contact;
+use App\Models\Deposit;
 use App\Models\JournalEntry;
 use App\Models\JournalLine;
+use App\Models\Transfer;
 use App\Rules\MoneyString;
 use App\Rules\ValidAccountParent;
 use App\Services\Banking\AccountCurrencyAmounts;
 use App\Services\Posting\ChequePoster;
 use App\Services\Posting\DepositPoster;
-use App\Services\Posting\DocumentNumberGenerator;
 use App\Services\Posting\ExpensePoster;
 use App\Services\Posting\JournalPoster;
 use App\Services\Posting\TransferPoster;
@@ -32,6 +34,7 @@ use App\Support\Access\CurrentViewer;
 use App\Support\Access\PayrollDetail;
 use App\Support\Access\PermissionSet;
 use App\Support\Access\RouteGate;
+use App\Support\Banking\BankLineMemo;
 use App\Support\Banking\LastBankAccount;
 use App\Support\Money;
 use App\Support\Preferences\UserPreferences;
@@ -126,6 +129,8 @@ new #[Title('Bank register')] class extends Component
     public string $inlineNewPayeeNotes = '';
 
     public string $inlineMemo = '';
+
+    public string $inlineChequeNo = '';
 
     public string $inlinePayment = '';
 
@@ -377,7 +382,32 @@ new #[Title('Bank register')] class extends Component
     /** The line's memo as this viewer may see it. */
     public function lineMemo(JournalLine $line): ?string
     {
-        return $this->hidesLine($line) ? PayrollDetail::label() : ($line->memo ?? $line->journalEntry?->memo);
+        if ($this->hidesLine($line)) {
+            return PayrollDetail::label();
+        }
+
+        $entry = $line->journalEntry;
+        $source = $entry?->source;
+
+        if ($source instanceof Cheque && blank($source->cheque_no)) {
+            return BankLineMemo::forSource($source);
+        }
+
+        return $line->memo ?? $entry?->memo;
+    }
+
+    /** Link register entries to their source document when it has a dedicated page. */
+    public function lineEntryUrl(JournalLine $line): string
+    {
+        $entry = $line->journalEntry;
+        $source = $entry?->source;
+
+        return match (true) {
+            $source instanceof Transfer => route('transfers.show', ['company' => $this->company->slug, 'transfer' => $source->id]),
+            $source instanceof Cheque => route('cheques.show', ['company' => $this->company->slug, 'cheque' => $source->id]),
+            $source instanceof Deposit => route('deposits.show', ['company' => $this->company->slug, 'deposit' => $source->id]),
+            default => route('journal.show', ['company' => $this->company->slug, 'entry' => $entry->id]),
+        };
     }
 
     /** The transaction's payee, or its associated contacts when unnamed. */
@@ -1139,6 +1169,7 @@ new #[Title('Bank register')] class extends Component
         $this->inlinePayeeModalStep = '';
         $this->resetInlineNewPayeeDraft('');
         $this->inlineMemo = '';
+        $this->inlineChequeNo = '';
         $this->inlinePayment = '';
         $this->inlineDeposit = '';
         $this->inlineSplitLines = [];
@@ -1283,6 +1314,7 @@ new #[Title('Bank register')] class extends Component
             'inlineAccountId' => $hasSplitLines ? ['nullable', 'integer'] : ['required', 'integer', $categoryAccountRule],
             'inlinePayeeContactId' => ['nullable', 'integer'],
             'inlineMemo' => ['nullable', 'string'],
+            'inlineChequeNo' => ['nullable', 'string', 'max:40'],
             'inlinePayment' => ['nullable', 'string', new MoneyString],
             'inlineDeposit' => ['nullable', 'string', new MoneyString],
             'inlineSplitLines' => $hasSplitLines ? ['required', 'array', 'min:1'] : ['nullable', 'array'],
@@ -1477,7 +1509,7 @@ new #[Title('Bank register')] class extends Component
                 if ($isCheque) {
                     $cheque = app(SaveCheque::class)->handle([
                         'bank_account_id' => $registerAccount->id,
-                        'cheque_no' => app(DocumentNumberGenerator::class)->nextChequeNumber($this->company, $registerAccount->id),
+                        'cheque_no' => trim((string) ($validated['inlineChequeNo'] ?? '')),
                         'cheque_date' => $validated['inlineDate'],
                         'payee_contact_id' => $payeeContactId,
                         'payee_name' => $payee,
@@ -1654,8 +1686,9 @@ new #[Title('Bank register')] class extends Component
         <table class="w-full text-sm">
             <thead class="sticky top-0 z-10 bg-muted">
                 <tr>
+                    <th class="px-3 py-2 text-left">{{ __('View') }}</th>
                     <th class="px-3 py-2 text-left"><x-sort-header field="date" :current-field="$sortField" :current-dir="$sortDir" :label="__('Date')" /></th>
-                    <th class="px-3 py-2 text-left"><x-sort-header field="entry" :current-field="$sortField" :current-dir="$sortDir" :label="__('Entry #')" /></th>
+                    <th class="px-3 py-2 text-left">{{ $company->jurisdiction->chequeLabel('number') }}</th>
                     <th class="px-3 py-2 text-left"><x-sort-header field="memo" :current-field="$sortField" :current-dir="$sortDir" :label="__('Payee')" /></th>
                     <th class="w-32 px-2 py-2 text-right whitespace-nowrap"><x-sort-header field="payment" :current-field="$sortField" :current-dir="$sortDir" :label="$creditCardRegister ? __('Charge') : __('Payment')" align="right" /></th>
                     <th class="px-3 py-2 w-24"><x-sort-header field="cleared" :current-field="$sortField" :current-dir="$sortDir" :label="__('Cleared')" /></th>
@@ -1667,12 +1700,15 @@ new #[Title('Bank register')] class extends Component
                 @forelse ($this->lines as $line)
                     @php $isVoid = isset($this->voidLineIds[$line->id]); @endphp
                     <tr data-test="register-row" class="@if ($line->cleared_at) bg-green-50 dark:bg-green-900/10 @elseif ($isVoid) text-muted-foreground @endif">
+                        <td class="px-3 py-2">
+                            @unless ($this->hidesLine($line))
+                                <a href="{{ $this->lineEntryUrl($line) }}" wire:navigate class="underline" data-test="register-entry-link">{{ __('View') }}</a>
+                            @endunless
+                        </td>
                         <td class="px-3 py-2 whitespace-nowrap">{{ $line->journalEntry->entry_date->toDateString() }}</td>
                         <td class="px-3 py-2 font-mono">
-                            @if ($this->hidesLine($line))
-                                {{ $line->journalEntry->entry_no }}
-                            @else
-                                <a href="{{ route('journal.show', ['company' => $company->slug, 'entry' => $line->journalEntry->id]) }}" wire:navigate class="underline">{{ $line->journalEntry->entry_no }}</a>
+                            @if (! $this->hidesLine($line) && ($source = $line->journalEntry->source) instanceof Cheque && filled($source->cheque_no))
+                                <span data-test="register-check-number">{{ $source->cheque_no }}</span>
                             @endif
                         </td>
                         <td class="px-3 py-2">
@@ -1736,7 +1772,7 @@ new #[Title('Bank register')] class extends Component
                         <td class="px-3 py-2 text-right font-mono" data-test="register-balance">{{ number_format(($this->runningBalances[$line->id] ?? 0) / 100, 2) }}</td>
                     </tr>
                 @empty
-                    <tr><td colspan="7" class="px-3 py-8 text-center text-muted-foreground">{{ __('No transactions on this account.') }}</td></tr>
+                    <tr><td colspan="8" class="px-3 py-8 text-center text-muted-foreground">{{ __('No transactions on this account.') }}</td></tr>
                 @endforelse
                 @if ($this->account
                     && ! in_array($this->account->subtype, [AccountSubtype::AccountsReceivable, AccountSubtype::UndepositedFunds], true)
@@ -1749,6 +1785,7 @@ new #[Title('Bank register')] class extends Component
                         ], true))
                     && ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit()))
                     <tr data-test="register-inline-entry" class="sticky bottom-0 z-10 bg-muted align-top">
+                        <td class="px-3 py-2"></td>
                         <td class="px-2 py-2">
                             <div class="space-y-2">
                                 <flux:input type="date" wire:model="inlineDate" aria-label="{{ __('Date') }}" class="h-10 w-full" data-test="inline-entry-date" />
@@ -1757,7 +1794,19 @@ new #[Title('Bank register')] class extends Component
                                 </flux:button>
                             </div>
                         </td>
-                        <td class="px-3 py-2 text-muted-foreground">—</td>
+                        <td class="px-3 py-2">
+                            @if ($this->account?->subtype === AccountSubtype::Bank && $this->canCreateInlineCheque())
+                                <div class="w-24">
+                                    <flux:input
+                                        wire:model="inlineChequeNo"
+                                        :placeholder="$company->jurisdiction->chequeLabel('number')"
+                                        :aria-label="$company->jurisdiction->chequeLabel('number')"
+                                        class="w-full"
+                                        data-test="inline-entry-cheque-no"
+                                    />
+                                </div>
+                            @endif
+                        </td>
                         <td class="px-2 py-2">
                             <div class="min-w-[480px] space-y-2">
                                 @if ($this->canCreateInlinePayment() || $this->canCreateInlineDeposit())

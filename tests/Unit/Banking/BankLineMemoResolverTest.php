@@ -20,6 +20,8 @@ use App\Support\Banking\BankLineMemo;
 dataset('bank documents', [
     'deposit' => [fn () => new Deposit(['memo' => 'August 2026 Interac Deposits']), 'Deposit', 'Deposit: August 2026 Interac Deposits'],
     'cheque' => [fn () => new Cheque(['cheque_no' => '2001', 'memo' => 'September hydro']), 'Cheque 2001', 'Cheque 2001: September hydro'],
+    'cheque without number' => [fn () => new Cheque(['cheque_no' => '', 'memo' => 'September hydro']), '', 'September hydro'],
+    'cheque without number or memo' => [fn () => new Cheque(['cheque_no' => '', 'memo' => null]), '', ''],
     'expense with reference' => [fn () => new Expense(['reference' => 'DEBIT-77', 'memo' => 'Chairs']), 'Expense DEBIT-77', 'Expense DEBIT-77: Chairs'],
     'expense without reference' => [fn () => new Expense(['memo' => 'Chairs']), 'Expense', 'Expense: Chairs'],
     'transfer' => [fn () => new Transfer(['transfer_no' => 'TR-9', 'memo' => 'Sweep']), 'Transfer TR-9', 'Transfer TR-9: Sweep'],

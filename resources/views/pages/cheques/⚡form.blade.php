@@ -693,7 +693,7 @@ new #[Title('Cheque')] class extends Component
 
         $validated = $this->validate([
             'bank_account_id' => ['required', 'integer', Rule::exists('accounts', 'id')->where('company_id', $companyId)->where('subtype', AccountSubtype::Bank->value)],
-            'cheque_no' => ['required', 'string', 'max:40'],
+            'cheque_no' => ['nullable', 'string', 'max:40'],
             'cheque_date' => ['required', 'date'],
             'payee_contact_id' => ['nullable', 'integer', Rule::exists('contacts', 'id')->where('company_id', $companyId)],
             'payee_name' => ['required', 'string', 'max:255'],
@@ -730,7 +730,7 @@ new #[Title('Cheque')] class extends Component
 
         return [
             'bank_account_id' => $validated['bank_account_id'],
-            'cheque_no' => $validated['cheque_no'],
+            'cheque_no' => trim((string) ($validated['cheque_no'] ?? '')),
             'cheque_date' => $validated['cheque_date'],
             'payee_contact_id' => $validated['payee_contact_id'] ?: null,
             'payee_name' => $validated['payee_name'],
@@ -943,7 +943,7 @@ new #[Title('Cheque')] class extends Component
             </flux:select>
 
             <div>
-                <flux:input wire:model.blur="cheque_no" :label="$j->chequeLabel('number')" required data-test="cheque-no-input" />
+                <flux:input wire:model.blur="cheque_no" :label="$j->chequeLabel('number')" data-test="cheque-no-input" />
                 @if ($this->duplicateChequeNoWarning)
                     <flux:text class="mt-1 flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400" data-test="duplicate-cheque-no-warning">
                         <flux:icon name="exclamation-triangle" class="size-4 shrink-0" />

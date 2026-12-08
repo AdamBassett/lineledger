@@ -36,6 +36,10 @@ class BankLineMemo
     {
         $detail = self::flatten($detail);
 
+        if ($label === '') {
+            return $detail;
+        }
+
         return $detail === '' ? $label : $label.': '.$detail;
     }
 
@@ -57,7 +61,7 @@ class BankLineMemo
     {
         return match (true) {
             $source instanceof Deposit => 'Deposit',
-            $source instanceof Cheque => 'Cheque '.$source->cheque_no,
+            $source instanceof Cheque => filled($source->cheque_no) ? 'Cheque '.$source->cheque_no : '',
             $source instanceof Expense => $source->reference ? 'Expense '.$source->reference : 'Expense',
             $source instanceof Transfer => 'Transfer '.$source->transfer_no,
             // A negative customer receipt is money refunded to the customer.

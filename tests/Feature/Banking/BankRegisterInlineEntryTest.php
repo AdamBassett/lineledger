@@ -55,6 +55,7 @@ it('keeps an empty inline entry row at the end of the register', function () {
         ->assertSeeHtml('data-test="inline-payee-combo"')
         ->assertSeeHtml('data-test="inline-payee-disclosure"')
         ->assertDontSeeHtml('data-test="inline-payee-option"')
+        ->assertSeeHtml('data-test="inline-entry-cheque-no"')
         ->assertSeeHtml('data-test="inline-entry-payment"')
         ->assertSeeHtml('data-test="inline-entry-deposit"')
         ->assertSeeHtml('data-test="save-inline-entry"')
@@ -261,8 +262,9 @@ it('uses the exact matching contact when the typed payee loses focus', function 
 it('creates and posts a cheque when an amount is entered in Payment', function () {
     $payee = inlineRegisterPayee();
 
-    inlineRegisterFor($this)
+    $register = inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
+        ->set('inlineChequeNo', 'CHK-902')
         ->set('inlineAccountId', $this->expense->id)
         ->call('selectInlinePayee', $payee->id)
         ->set('inlineMemo', 'Printer paper')
@@ -274,6 +276,7 @@ it('creates and posts a cheque when an amount is entered in Payment', function (
 
     expect($cheque->status)->toBe(ChequeStatus::Posted)
         ->and($cheque->bank_account_id)->toBe($this->bank->id)
+        ->and($cheque->cheque_no)->toBe('CHK-902')
         ->and($cheque->payee_name)->toBe('Office Supply Co.')
         ->and($cheque->payee_contact_id)->toBe($payee->id)
         ->and((int) $cheque->amount_cents)->toBe(4250)
@@ -285,6 +288,24 @@ it('creates and posts a cheque when an amount is entered in Payment', function (
         ->assertSeeText('Office Supply Co.')
         ->assertSeeText($this->expense->code.' — '.$this->expense->displayName())
         ->assertSeeText('Printer paper');
+
+    $register->assertSeeHtml('href="'.route('cheques.show', ['company' => $this->company->slug, 'cheque' => $cheque->id]).'"')
+        ->assertSeeHtml('>View</a>')
+        ->assertSeeHtml('data-test="register-check-number">'.$cheque->cheque_no.'</span>');
+});
+
+it('keeps the inline cheque number blank when none is entered', function () {
+    $payee = inlineRegisterPayee();
+
+    inlineRegisterFor($this)
+        ->set('inlineDate', '2026-01-15')
+        ->set('inlineAccountId', $this->expense->id)
+        ->call('selectInlinePayee', $payee->id)
+        ->set('inlinePayment', '42.50')
+        ->call('saveInlineEntry')
+        ->assertHasNoErrors();
+
+    expect(Cheque::query()->where('company_id', $this->company->id)->firstOrFail()->cheque_no)->toBe('');
 });
 
 it('records a blank-payee payment to another bank account as a transfer', function () {
@@ -297,7 +318,7 @@ it('records a blank-payee payment to another bank account as a transfer', functi
         'normal_balance' => AccountSubtype::Bank->type()->normalBalance(),
     ]);
 
-    inlineRegisterFor($this)
+    $register = inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $savings->id)
         ->set('inlinePayment', '65.00')
@@ -313,6 +334,9 @@ it('records a blank-payee payment to another bank account as a transfer', functi
         ->and((int) $transfer->to_amount_cents)->toBe(6500)
         ->and($transfer->journalEntry)->not->toBeNull()
         ->and(Cheque::query()->where('company_id', $this->company->id)->exists())->toBeFalse();
+
+    $register->assertSeeHtml('href="'.route('transfers.show', ['company' => $this->company->slug, 'transfer' => $transfer->id]).'"')
+        ->assertSeeHtml('>View</a>');
 });
 
 it('records a blank-payee deposit from another bank account as a transfer', function () {
@@ -355,7 +379,7 @@ it('shows a payee validation error instead of inserting a cheque with a null pay
 it('creates and posts a deposit when an amount is entered in Deposit', function () {
     $payee = inlineRegisterPayee('Local Customer', 'is_customer');
 
-    inlineRegisterFor($this)
+    $register = inlineRegisterFor($this)
         ->set('inlineDate', '2026-01-15')
         ->set('inlineAccountId', $this->income->id)
         ->call('selectInlinePayee', $payee->id)
@@ -372,6 +396,9 @@ it('creates and posts a deposit when an amount is entered in Deposit', function 
         ->and($deposit->journalEntry)->not->toBeNull()
         ->and($deposit->lines()->first()->account_id)->toBe($this->income->id)
         ->and($deposit->lines()->first()->contact_id)->toBe($payee->id);
+
+    $register->assertSeeHtml('href="'.route('deposits.show', ['company' => $this->company->slug, 'deposit' => $deposit->id]).'"')
+        ->assertSeeHtml('>View</a>');
 });
 
 it('shows a blank entry row in a credit-card register with card transaction labels', function () {
@@ -393,7 +420,7 @@ it('records a journal entry from an other-asset register', function () {
         'normal_balance' => AccountSubtype::OtherAsset->type()->normalBalance(),
     ]);
 
-    inlineRegisterFor($this, $account->id)
+    $register = inlineRegisterFor($this, $account->id)
         ->assertSeeText('Account register')
         ->assertSeeHtml('data-test="register-inline-entry"')
         ->set('inlineDate', '2026-01-15')
@@ -412,6 +439,9 @@ it('records a journal entry from an other-asset register', function () {
         ->and((int) $assetLine->credit_cents)->toBe(0)
         ->and($assetLine->contact_id)->toBe($payee->id)
         ->and((int) $incomeLine->credit_cents)->toBe(7500);
+
+    $register->assertSeeHtml('href="'.route('journal.show', ['company' => $this->company->slug, 'entry' => $entry->id]).'"')
+        ->assertSeeHtml('>View</a>');
 });
 
 it('records liability payments as debits in a long-term liability register', function () {

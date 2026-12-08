@@ -66,6 +66,26 @@ it('puts the deposit memo on the bank line so the register identifies the row', 
     expect(bankLineMemoOnBankLeg($deposit))->toBe('Deposit: August 2026 Interac Deposits');
 });
 
+it('omits the cheque label from the bank line when no cheque number is entered', function () {
+    $cheque = Cheque::create([
+        'bank_account_id' => $this->bank->id,
+        'cheque_no' => '',
+        'cheque_date' => now()->toDateString(),
+        'payee_name' => 'Hydro',
+        'memo' => 'September hydro',
+    ]);
+    $cheque->lines()->create([
+        'account_id' => $this->expenseAccount->id,
+        'description' => 'Hydro',
+        'amount_cents' => 5000,
+        'line_order' => 0,
+    ]);
+
+    app(ChequePoster::class)->post($cheque);
+
+    expect(bankLineMemoOnBankLeg($cheque->fresh()))->toBe('September hydro');
+});
+
 it('leaves the bare label when the deposit has no memo', function () {
     expect(bankLineMemoOnBankLeg(bankLineMemoDeposit(null)))->toBe('Deposit');
     expect(bankLineMemoOnBankLeg(bankLineMemoDeposit('   ', 'DEP-M-2')))->toBe('Deposit');
@@ -167,6 +187,37 @@ it('shows the composed memo in the bank register', function () {
         ->test('pages::banking.register', ['company' => $this->company])
         ->set('account_id', $this->bank->id)
         ->assertSee('Deposit: August 2026 Interac Deposits');
+});
+
+it('hides a stale cheque label in the register when the cheque number is blank', function () {
+    $user = User::factory()->create();
+    $this->company->members()->attach($user, ['role' => CompanyRole::Owner->value]);
+
+    $cheque = Cheque::create([
+        'bank_account_id' => $this->bank->id,
+        'cheque_no' => '',
+        'cheque_date' => now()->toDateString(),
+        'payee_name' => 'Hydro',
+        'memo' => 'September hydro',
+    ]);
+    $cheque->lines()->create([
+        'account_id' => $this->expenseAccount->id,
+        'description' => 'Hydro',
+        'amount_cents' => 5000,
+        'line_order' => 0,
+    ]);
+    app(ChequePoster::class)->post($cheque);
+
+    JournalLine::query()
+        ->where('journal_entry_id', $cheque->journal_entry_id)
+        ->where('account_id', $this->bank->id)
+        ->update(['memo' => 'Cheque : September hydro']);
+
+    Livewire::actingAs($user)
+        ->test('pages::banking.register', ['company' => $this->company])
+        ->set('account_id', $this->bank->id)
+        ->assertSee('September hydro')
+        ->assertDontSee('Cheque : September hydro');
 });
 
 it('backfills bank line memos posted before the memo was carried across', function () {
